@@ -1899,7 +1899,7 @@
          the engine parameters together.
        - TRADEMARK_BLOCKLIST (C10): stripped from generated keywords/titles.
        ------------------------------------------------------------------------ */
-    const APP_VERSION = "4.4.8";
+    const APP_VERSION = "4.5.0";
     /* CHANGELOG — v4.4.8: METADATA SPEC REFINED AGAIN (user, voice
        call 2026-12-03 14:01). Keywords stay at exactly 45 in two
        tiers, but positions 1-10 must now be the MOST SEARCHABLE and
@@ -6961,8 +6961,9 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
          A2 applies strict encoder backpressure (encodeQueueSize <= 2),
          A3 reuses ONE canvas, closes every VideoFrame right after encode,
             stores nothing per-frame, yields to the event loop every 2 frames,
-         A4 streams muxer output to OPFS (fragmented MP4, no fastStart) and
-            only falls back to an in-memory ArrayBufferTarget without OPFS,
+         A4 writes muxer output to an in-memory ArrayBufferTarget
+            (fastStart:"in-memory"; the old OPFS fragmented branch was
+            removed in v4.5.0 — it zeroed the MP4 header durations),
          A5 caps bitrate at safe levels and warns before very heavy renders,
          A6/A7 surfaces failures with the exact error + frame number and
             offers Retry options (the creation is kept; retries render at
@@ -7111,40 +7112,26 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       }
       const libs = await loadMuxerLibs(); // throws err.code = "NO_MUXER"
 
-      // ---- A4: output target — OPFS streaming first, memory fallback ----
+      // ---- A4: output target — in-memory ArrayBufferTarget ONLY (v4.5.0) ----
+      // The OPFS streaming branch was REMOVED. It built the MP4 muxer with
+      // fastStart:"fragmented", which writes mvhd/tkhd/mdhd durations as 0
+      // and leaves the moov sample table empty (the real timeline lives only
+      // in moof fragments). Android Gallery/MediaProvider read those headers
+      // and showed 0:00 for every render. The in-memory target below, with
+      // fastStart:"in-memory", writes the correct durations and full tables.
+      // (The opfs* variables stay declared-null so the error-cleanup code
+      // below, which guards on them, remains a harmless no-op.)
       const MuxerImpl = isWebm ? libs.webm.Muxer : libs.mp4.Muxer;
       const videoTrack = isWebm
         ? { codec: picked.codecString.startsWith("vp09") ? "V_VP9" : "V_VP8", width, height, frameRate: fps }
         : { codec: "avc", width, height };
       let muxer = null, opfsRoot = null, opfsHandle = null, opfsWritable = null, arrayTarget = null, viaOpfs = false;
       const opfsName = `flowstudio-render-${Date.now()}.${isWebm ? "webm" : "mp4"}`;
-      try {
-        if (navigator.storage && navigator.storage.getDirectory) {
-          opfsRoot = await navigator.storage.getDirectory();
-          opfsHandle = await opfsRoot.getFileHandle(opfsName, { create: true });
-          opfsWritable = await opfsHandle.createWritable();
-          // IMPORTANT: muxer v5's StreamTarget takes an { onData } options
-          // object (for web WritableStreams) — passing the file stream to it
-          // silently drops every write and yields a 0-byte file. The correct
-          // target for a FileSystemWritableFileStream is
-          // FileSystemWritableFileStreamTarget (exported by both muxers).
-          const FsTargetImpl = isWebm ? libs.webm.FileSystemWritableFileStreamTarget : libs.mp4.FileSystemWritableFileStreamTarget;
-          const streamTarget = new FsTargetImpl(opfsWritable);
-          muxer = isWebm
-            ? new MuxerImpl({ target: streamTarget, video: videoTrack, firstTimestampBehavior: "offset" })
-            : new MuxerImpl({ target: streamTarget, video: videoTrack, fastStart: "fragmented", firstTimestampBehavior: "offset" });
-          viaOpfs = true;
-        }
-      } catch (e) {
-        muxer = null; viaOpfs = false; // fall through to ArrayBufferTarget
-      }
-      if (!muxer) {
-        const ArrayTargetImpl = isWebm ? libs.webm.ArrayBufferTarget : libs.mp4.ArrayBufferTarget;
-        arrayTarget = new ArrayTargetImpl();
-        muxer = isWebm
-          ? new MuxerImpl({ target: arrayTarget, video: videoTrack, firstTimestampBehavior: "offset" })
-          : new MuxerImpl({ target: arrayTarget, video: videoTrack, fastStart: "in-memory", firstTimestampBehavior: "offset" });
-      }
+      const ArrayTargetImpl = isWebm ? libs.webm.ArrayBufferTarget : libs.mp4.ArrayBufferTarget;
+      arrayTarget = new ArrayTargetImpl();
+      muxer = isWebm
+        ? new MuxerImpl({ target: arrayTarget, video: videoTrack, firstTimestampBehavior: "offset" })
+        : new MuxerImpl({ target: arrayTarget, video: videoTrack, fastStart: "in-memory", firstTimestampBehavior: "offset" });
 
       // ---- Encoder (error callback per A6) ----
       let encoderError = null;

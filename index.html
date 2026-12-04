@@ -1899,7 +1899,43 @@
          the engine parameters together.
        - TRADEMARK_BLOCKLIST (C10): stripped from generated keywords/titles.
        ------------------------------------------------------------------------ */
-    const APP_VERSION = "4.5.2";
+    const APP_VERSION = "4.5.3";
+    /* CHANGELOG — v4.5.3: SPEED ROUND 2 (user's phone test of v4.5.2
+       passed — 30 videos in a row, no hang — and he asked for more
+       speed, toward ~3 s per video). Four changes, all measured in the
+       v453-speed-test harness:
+       (1) PER-ATTEMPT TIMEOUTS on every Gemini call. Before this, the
+       only AbortController in the app was the key test's 12 s one — the
+       code and metadata fetches had NO timeout, so a model that
+       accepted the connection but never answered (measured:
+       gemini-flash-latest >60 s) blocked the whole generation, and a
+       chain of slow candidates multiplied the wait. Code calls now cap
+       at 15 s per attempt, JSON calls at 12 s; a timeout aborts and
+       falls through to the NEXT candidate instead of being mistaken
+       for "no internet".
+       (2) METADATA RUNS CONCURRENTLY with the code call in Create
+       (and with the render in Production). The metadata call needs
+       only the prompt; it used to wait for the finished code and then
+       run as a second, fully serial Gemini call (~2 s measured). It
+       now fires at the same moment as the code call and is joined when
+       the code validates — same title / description / exactly-45-
+       keyword output, same embed step.
+       (3) FASTEST-MODEL-FIRST is now deterministic in the fast tier:
+       gemini-3.1-flash-lite (measured ~2.3 s per code call on the
+       user's key) leads the Lite bucket, and the metadata call uses
+       the same fast-first candidate order.
+       (4) RENDER ENCODER latency ladder: pickEncoderConfig tries
+       latencyMode "speed" first per candidate, then "realtime", then
+       the old "quality". NOTE: "speed" is not a valid WebCodecs
+       LatencyMode enum value (verified in Chromium: isConfigSupported
+       and configure both throw TypeError for it) — engines reject it
+       instantly and the ladder lands on "realtime", the spec's actual
+       low-latency mode, which is what this change delivers; "quality"
+       remains the final fallback so a supported config is found
+       wherever one exists. Hardware-first search order (v4.5.1) and
+       the v4.5.2 drain/stall mechanics are untouched, as are the
+       muxer, the metadata content rules, the UI, the forced
+       4K·60fps·16:9 defaults and the wake lock.
     /* CHANGELOG — v4.4.8: METADATA SPEC REFINED AGAIN (user, voice
        call 2026-12-03 14:01). Keywords stay at exactly 45 in two
        tiers, but positions 1-10 must now be the MOST SEARCHABLE and
@@ -4650,6 +4686,34 @@
       return headers;
     }
 
+    // v4.5.3 (speed): EVERY Gemini attempt now carries a hard per-attempt
+    // timeout. Before this, the only AbortController in the app was the
+    // key test's — the code and metadata fetches passed no signal at
+    // all, so a model that accepted the connection but never answered
+    // (measured on the user's key: gemini-flash-latest >60 s) blocked
+    // the whole generation until the browser's own fetch gave up, and
+    // several slow candidates multiplied that wait. An abort is NOT a
+    // network failure: callers detect it with isAbortErr, record it and
+    // fall through to the NEXT candidate. The timer is deliberately
+    // left to fire even after the headers arrive — aborting a completed
+    // request is a no-op, and a body that stalls mid-reply is still cut
+    // at the same budget.
+    const GEMINI_TEXT_TIMEOUT_MS = 15000; // code call — flash-lite measured ~2.3 s; 15 s is a hard ceiling, not a target
+    const GEMINI_JSON_TIMEOUT_MS = 12000; // metadata / params JSON — measured ~2 s; matches the key test's 12 s precedent
+    async function fetchGemini(model, apiKey, bodyObj, timeoutMs) {
+      const ctl = new AbortController();
+      setTimeout(() => { try { ctl.abort(); } catch (e) { /* already settled */ } }, timeoutMs);
+      return fetch(geminiUrl(model, apiKey), {
+        method: "POST",
+        headers: geminiHeaders(apiKey),
+        body: JSON.stringify(bodyObj),
+        signal: ctl.signal
+      });
+    }
+    function isAbortErr(e) {
+      return !!(e && (e.name === "AbortError" || /abort/i.test(String(e.message || ""))));
+    }
+
     // Rank discovered models: fast/cheap flash first (most free quota),
     // stable releases before previews/experiments.
     function rankDiscoveredModels(names) {
@@ -4814,7 +4878,12 @@
     async function getFastCodeModelCandidates() {
       const list = await getModelCandidates();
       if (list.length <= 1) return list;
-      const lite = list.filter(m => /lite/i.test(m));
+      // v4.5.3 (speed): inside the Lite tier the order is now
+      // deterministic — gemini-3.1-flash-lite leads (measured ~2.3 s
+      // per code call on the user's key, 2026-12-03); the rest keep
+      // the discovery ranker's order (Array.sort is stable).
+      const lite = rankDiscoveredModels(list.filter(m => /lite/i.test(m)))
+        .sort((a, b) => (a === "gemini-3.1-flash-lite" ? 0 : 1) - (b === "gemini-3.1-flash-lite" ? 0 : 1));
       const flash = list.filter(m => !/lite/i.test(m) && !/pro/i.test(m));
       const pro = list.filter(m => /pro/i.test(m) && !/lite/i.test(m));
       let ordered = [...lite, ...flash, ...pro];
@@ -4992,7 +5061,7 @@
       }
     }
 
-    async function callGeminiJSON(promptText, base64Image = null) {
+    async function callGeminiJSON(promptText, base64Image = null, { fastFirst = false } = {}) {
       const apiKey = getApiKey();
       if (!apiKey) {
         throw new Error("NO_API_KEY");
@@ -5020,19 +5089,19 @@
       // whichever model actually worked.
       let lastError = null;
       let sawQuota = false;
-      for (const model of await getModelCandidates()) {
+      // v4.5.3 (speed): fastFirst callers (the Create metadata call) walk
+      // the same Lite-first candidate order as Code Mode's first attempt
+      // instead of the remembered-model-first order.
+      const jsonCandidates = fastFirst ? await getFastCodeModelCandidates() : await getModelCandidates();
+      for (const model of jsonCandidates) {
         try {
-          const res = await fetch(geminiUrl(model, apiKey), {
-            method: "POST",
-            headers: geminiHeaders(apiKey),
-            body: JSON.stringify({
-              contents: [{ parts }],
-              generationConfig: {
-                responseMimeType: "application/json",
-                temperature: 0.4
-              }
-            })
-          });
+          const res = await fetchGemini(model, apiKey, {
+            contents: [{ parts }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.4
+            }
+          }, GEMINI_JSON_TIMEOUT_MS);
 
           if (!res.ok) {
             const errText = await res.text();
@@ -5080,6 +5149,13 @@
           if (keyStatus.model !== model) setKeyStatus(keyStatus.status === "unset" ? "valid" : keyStatus.status, "", model);
           return parseGeminiJSON(rawText);
         } catch (err) {
+          if (isAbortErr(err)) {
+            // v4.5.3: this model ate the whole per-attempt budget —
+            // record it and fall through to the next candidate instead
+            // of mistaking a slow model for a dead connection.
+            lastError = new Error(`Model ${model} timed out after ${GEMINI_JSON_TIMEOUT_MS / 1000}s`);
+            continue;
+          }
           if (err instanceof TypeError) {
             // Network-level failure (offline / DNS)
             setKeyStatus("offline");
@@ -5133,18 +5209,21 @@
         for (let tryN = 1; tryN <= maxTries; tryN++) {
           let res;
           try {
-            res = await fetch(geminiUrl(model, apiKey), {
-              method: "POST",
-              headers: geminiHeaders(apiKey),
-              body: JSON.stringify({
-                contents: [{ parts }],
-                generationConfig: {
-                  temperature: 0.7,
-                  maxOutputTokens
-                }
-              })
-            });
+            res = await fetchGemini(model, apiKey, {
+              contents: [{ parts }],
+              generationConfig: {
+                temperature: 0.7,
+                maxOutputTokens
+              }
+            }, GEMINI_TEXT_TIMEOUT_MS);
           } catch (netErr) {
+            if (isAbortErr(netErr)) {
+              // v4.5.3: this model ate the whole per-attempt budget —
+              // no same-model retry (a hung model would just eat the
+              // budget again); record it and move to the next candidate.
+              lastError = new Error(`Model ${model} timed out after ${GEMINI_TEXT_TIMEOUT_MS / 1000}s`);
+              break;
+            }
             // fetch itself threw → no connectivity
             setKeyStatus("offline");
             throw new Error("No internet connection.");
@@ -5179,7 +5258,18 @@
             throw new Error(`Gemini API error (${res.status}): ${errText.slice(0, 120)}`);
           }
 
-          const data = await res.json();
+          let data;
+          try {
+            data = await res.json();
+          } catch (bodyErr) {
+            if (isAbortErr(bodyErr)) {
+              // v4.5.3: the reply stalled mid-body past the attempt
+              // budget — next candidate, same as a header stall.
+              lastError = new Error(`Model ${model} timed out after ${GEMINI_TEXT_TIMEOUT_MS / 1000}s`);
+              break;
+            }
+            throw bodyErr;
+          }
           const respParts = data?.candidates?.[0]?.content?.parts || [];
           const rawText = respParts
             .filter(p => p && p.thought !== true && typeof p.text === "string")
@@ -5755,13 +5845,23 @@ Composing screens and data displays: when the description asks for a screen, pan
     // actually draws. Throws when the reply is unusable so the caller can
     // fall back to the built-in metadata.
     async function generateCodeMetadata(promptText, code) {
-      const buildInstruction = (retry) => `You write metadata for stock footage sites. You are given (1) the description a user asked for and (2) the animation program code that was generated from it. Describe what the code actually draws — the visible shapes, colours, layout and motion — rather than only what was requested. Every part of the metadata must be about THIS video and nothing else.
+      // v4.5.3 (speed): code may be null — the Create flow now fires
+      // this call CONCURRENTLY with the code call (the metadata needs
+      // only the prompt), so the instruction then describes what the
+      // request calls for instead of what the finished code draws.
+      // The content rules below (title ≤20 words, ~25-word
+      // description, exactly 45 two-tier keywords) are identical
+      // either way.
+      const hasCode = typeof code === "string" && code.trim().length > 0;
+      const buildInstruction = (retry) => `You write metadata for stock footage sites. ${hasCode
+        ? "You are given (1) the description a user asked for and (2) the animation program code that was generated from it. Describe what the code actually draws — the visible shapes, colours, layout and motion — rather than only what was requested."
+        : "You are given the description a user asked for. Describe the visible shapes, colours, layout and motion it calls for — exactly what the finished seamless loop will show."} Every part of the metadata must be about THIS video and nothing else.
 
 USER REQUEST: ${promptText}
-
+${hasCode ? `
 ANIMATION CODE:
 ${code}
-
+` : ""}
 Reply with ONLY a JSON object — no markdown fences, no commentary:
 { "title": "...", "description": "...", "keywords": [...], "category": "..." }
 - title: SEO-friendly and descriptive, built from the most common, closely-related terms and kept compact — at most 20 words; it must perfectly match what the video actually shows; clear English; no brand names, no artist names.
@@ -5771,7 +5871,7 @@ Reply with ONLY a JSON object — no markdown fences, no commentary:
       const site = STOCK_SITES[0];
       let lastCleaned = null;
       for (let attempt = 0; attempt < 2; attempt++) {
-        const meta = await callGeminiJSON(buildInstruction(attempt > 0));
+        const meta = await callGeminiJSON(buildInstruction(attempt > 0), null, { fastFirst: true });
         if (!meta || typeof meta.title !== "string" || !meta.title.trim() || !Array.isArray(meta.keywords)) {
           if (attempt === 1) throw new Error("Metadata reply incomplete");
           continue;
@@ -6133,15 +6233,25 @@ User prompt: ${prompt}`;
           let codeParams = null;
           let codeMeta = null;
           if (isCodeModeOn()) {
+            // v4.5.3 (speed): the metadata call needs only the PROMPT —
+            // it used to wait for the finished code and then run as a
+            // second, fully serial Gemini call (~2 s measured on the
+            // user's key). It now fires CONCURRENTLY with the code
+            // call (prompt-only instruction) and is joined below, the
+            // moment the code validates — the joined result is the
+            // same _codeMeta (title / description / exactly 45
+            // keywords) the save + embed steps have always consumed.
+            // The .catch guard keeps the promise handled even when
+            // the code path fails and the classic fallback never
+            // joins it.
+            const metaPromise = generateCodeMetadata(prompt, null).catch(() => null);
             if (state.mode === "reference" && state.refImageBase64) {
               codeParams = await generateCodeParamsFromImage(prompt, state.refImageBase64, localFallbackParams(prompt));
             } else {
               codeParams = await generateCodeParams({ promptText: prompt, baseParams: localFallbackParams(prompt) });
             }
             if (!codeParams) showToast(`Code Mode failed (${lastCodeFailKind || "transport"}) — building with the classic engine`);
-          }
-          if (codeParams) {
-            try { codeMeta = await generateCodeMetadata(prompt, codeParams.code); } catch (e) { codeMeta = null; }
+            if (codeParams) codeMeta = await metaPromise;
           }
           newParams = codeParams || await callGeminiJSON(systemInstruction, state.mode === "reference" ? state.refImageBase64 : null);
           if (codeMeta) newParams._codeMeta = codeMeta;
@@ -7206,13 +7316,25 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       // the old order silently settled for a SOFTWARE encoder at 4K60
       // instead of the hardware one a rung lower. Same codecs, same
       // bitrate, same latencyMode \u2014 only the search order changed.
+      // v4.5.3 (speed): latency-mode ladder inside the search — per
+      // (hardware, codec) candidate, "speed" is tried FIRST, then
+      // "realtime", then the old "quality". Verified in Chromium:
+      // "speed" is NOT a valid WebCodecs LatencyMode enum value, so
+      // isConfigSupported throws TypeError for it (caught below, per
+      // combination) and the ladder lands on "realtime" — the spec's
+      // actual low-latency mode, which asks the encoder for throughput
+      // over quality — while "quality" remains the final fallback, so
+      // a supported config is found wherever one exists, exactly as
+      // before. The v4.5.1 hardware-first order is unchanged.
       for (const hw of ["prefer-hardware", "prefer-software"]) {
         for (const codec of candidates) {
-          const cfg = { codec, width, height, bitrate, framerate: fps, hardwareAcceleration: hw, latencyMode: "quality" };
-          try {
-            const support = await VideoEncoder.isConfigSupported(cfg);
-            if (support && support.supported) return { config: cfg, codecString: codec };
-          } catch (e) { /* try the next combination */ }
+          for (const latencyMode of ["speed", "realtime", "quality"]) {
+            const cfg = { codec, width, height, bitrate, framerate: fps, hardwareAcceleration: hw, latencyMode };
+            try {
+              const support = await VideoEncoder.isConfigSupported(cfg);
+              if (support && support.supported) return { config: cfg, codecString: codec };
+            } catch (e) { /* try the next combination */ }
+          }
         }
       }
       return null;
@@ -9065,15 +9187,23 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
           updateFooterTitle();
 
           // 2) Metadata (AI when allowed, else the built-in generator).
+          // v4.5.3 (speed): the metadata call depends only on the
+          // prompt + params — NOT on the render — so it now runs
+          // CONCURRENTLY with the render in step 3 instead of blocking
+          // it; step 4 joins the result exactly as before. The no-op
+          // catch keeps the promise handled if the render throws
+          // first; the await below still rethrows a metadata failure.
           setRow(i, "🏷", "metadata…");
-          const meta = await buildProductionMetadata(promptText, state.params, gateOk);
-          state.lastMeta = { ...meta };
+          const metaPromise = buildProductionMetadata(promptText, state.params, gateOk);
+          metaPromise.catch(() => { /* handled at the join below */ });
 
           // 3) Render at the current Export settings (same engine and
           // safeguards as a normal render; no legacy real-time fallback).
           const settings = currentExportSettings();
           setRow(i, "🎬", `rendering ${settings.width}×${settings.height}…`);
           const result = await runRender(settings, { allowLegacy: false });
+          const meta = await metaPromise;
+          state.lastMeta = { ...meta };
           if (!result || !result.blob) throw new Error("Render returned no file");
 
           // 4) Embed the metadata into the MP4, then ZIP it with sidecars.

@@ -1899,7 +1899,7 @@
          the engine parameters together.
        - TRADEMARK_BLOCKLIST (C10): stripped from generated keywords/titles.
        ------------------------------------------------------------------------ */
-    const APP_VERSION = "4.5.0";
+    const APP_VERSION = "4.5.2";
     /* CHANGELOG — v4.4.8: METADATA SPEC REFINED AGAIN (user, voice
        call 2026-12-03 14:01). Keywords stay at exactly 45 in two
        tiers, but positions 1-10 must now be the MOST SEARCHABLE and
@@ -2179,8 +2179,26 @@
       });
     }
 
+    // v4.5.1: ONE shared connection for the whole session. Every helper
+    // used to call openDB() afresh and never close it, so a long session
+    // (dozens of renders, saves and library previews) accumulated live
+    // IDBDatabase connections. The cache drops itself on error or a
+    // version change so a stale handle can never wedge storage.
+    let _dbPromise = null;
+    function openDBShared() {
+      if (!_dbPromise) {
+        _dbPromise = openDB().then((db) => {
+          try {
+            db.onversionchange = () => { _dbPromise = null; try { db.close(); } catch (e) { /* ignore */ } };
+          } catch (e) { /* ignore */ }
+          return db;
+        }).catch((e) => { _dbPromise = null; throw e; });
+      }
+      return _dbPromise;
+    }
+
     async function dbGetAll() {
-      const db = await openDB();
+      const db = await openDBShared();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readonly");
         const req = tx.objectStore(STORE_NAME).getAll();
@@ -2190,7 +2208,7 @@
     }
 
     async function dbPut(item) {
-      const db = await openDB();
+      const db = await openDBShared();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readwrite");
         tx.objectStore(STORE_NAME).put(item);
@@ -2200,7 +2218,7 @@
     }
 
     async function dbDelete(id) {
-      const db = await openDB();
+      const db = await openDBShared();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readwrite");
         tx.objectStore(STORE_NAME).delete(id);
@@ -2210,7 +2228,7 @@
     }
 
     async function dbClear() {
-      const db = await openDB();
+      const db = await openDBShared();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readwrite");
         tx.objectStore(STORE_NAME).clear();
@@ -6098,6 +6116,7 @@ User prompt: ${prompt}`;
       const systemInstruction = buildMotionInstruction(prompt);
 
       try {
+        await acquireWakeLock(); // v4.5.2: screen stays on for the whole generation
         let newParams;
         // B7: gate on key status before any AI work.
         const gate = await ensureAIAllowed("Create motion");
@@ -6176,6 +6195,7 @@ User prompt: ${prompt}`;
         await saveCurrentCreation(prompt);
         showToast(`AI failed (${err.message}) — built with the built-in engine`);
       } finally {
+        releaseWakeLock(); // v4.5.2: pairs with the acquire at generation start
         btn.disabled = false;
         btn.innerHTML = `<span>✨ Create motion</span>`;
       }
@@ -6198,6 +6218,7 @@ Change request: "${changeReq}"
 Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, primaryColor, secondaryColor, accentColor, speed (integer 1-3), amplitude (0.1-1.0), density (8-48), texture, lighting (0.2-1.0).`;
 
       try {
+        await acquireWakeLock(); // v4.5.2: screen stays on for the whole refine
         let updated;
         // B7: same key gate as Create.
         const gate = await ensureAIAllowed("Refine");
@@ -6231,6 +6252,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       } catch (err) {
         showToast(`Refine error: ${err.message}`);
       } finally {
+        releaseWakeLock(); // v4.5.2: pairs with the acquire at refine start
         btn.disabled = false;
         btn.textContent = "Apply change";
       }
@@ -6834,8 +6856,10 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       const items = (state.creations || []).filter(c => state.libSelected.has(c.id));
       if (!items.length) { showToast("Mark at least one creation first."); return; }
       switchTab("export");
+      await acquireWakeLock(); // v4.5.2: one hold across the WHOLE Library batch
       const files = [];
       let done = 0;
+      try {
       for (const item of items) {
         const settings = currentExportSettings();
         settings.params = JSON.parse(JSON.stringify(item.params || {}));
@@ -6855,6 +6879,9 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
           console.warn("Library batch render failed for", item && item.id, e);
           if (e && e.message === "RENDER_CANCELLED") break;
         }
+      }
+      } finally {
+        releaseWakeLock();
       }
       if (files.length) {
         // v4.4: all renders are done — NOW the single Save-all action
@@ -7040,30 +7067,127 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
     }
 
     // C15: keep the screen awake during long renders.
+    // v4.5.2 (Jasim): generation and rendering must not stall when the
+    // phone screen turns off. The hold is now REFCOUNTED, so holders
+    // compose: runRender holds it for a single render; generation
+    // (Create / Refine) holds it for the whole AI job; batch jobs
+    // (render queue, Library batch, Production, one-click pipeline)
+    // hold it across ALL their items, so the lock is never dropped in
+    // the gaps between items where the screen could time out. The
+    // system auto-releases the lock when the page hides; the
+    // visibilitychange handler below re-acquires it when the page
+    // returns while any hold is still active. Where the Wake Lock API
+    // is unavailable, everything degrades to the previous behaviour —
+    // try/catch throughout, never a new failure mode.
     let _wakeLock = null;
+    let _wakeLockHolds = 0;
+    let _wakeLockPending = false;
+    async function _requestWakeLock() {
+      if (_wakeLock || _wakeLockPending || !("wakeLock" in navigator)) return;
+      _wakeLockPending = true;
+      try {
+        const sentinel = await navigator.wakeLock.request("screen");
+        _wakeLock = sentinel;
+        console.info("Wake lock acquired — screen stays on while generation/render runs");
+        sentinel.addEventListener("release", () => {
+          if (_wakeLock === sentinel) _wakeLock = null;
+          console.info("Wake lock released (screen may sleep again)");
+        });
+      } catch (e) {
+        _wakeLock = null; /* Wake Lock unavailable — work continues exactly as before */
+      } finally {
+        _wakeLockPending = false;
+      }
+    }
     async function acquireWakeLock() {
-      try { _wakeLock = await navigator.wakeLock.request("screen"); }
-      catch (e) { _wakeLock = null; /* Wake Lock unavailable — render continues */ }
+      _wakeLockHolds++;
+      await _requestWakeLock();
     }
     function releaseWakeLock() {
+      _wakeLockHolds = Math.max(0, _wakeLockHolds - 1);
+      if (_wakeLockHolds > 0) return; // another holder still needs the screen on
       try { if (_wakeLock) _wakeLock.release(); } catch (e) { /* ignore */ }
       _wakeLock = null;
     }
+    document.addEventListener("visibilitychange", () => {
+      // The system takes the lock when the page hides; if work is still
+      // running when the user comes back, take it again.
+      if (document.visibilityState === "visible" && _wakeLockHolds > 0 && !_wakeLock) {
+        console.info("Page visible again with generation/render still running — re-acquiring wake lock");
+        _requestWakeLock();
+      }
+    });
 
     // A2: strict backpressure. Resolves only when the encoder queue has
     // drained to <= maxQueue. The "dequeue" event wakes us early; a short
     // polling loop covers browsers without the event.
-    function waitForEncoderDrain(encoder, maxQueue = 2) {
+    // v4.5.1 (speed, modelled on MotionFlow's exportMP4 loop): drain
+    // threshold 6 (was 2), poll 4 ms (was 15 ms), and the dequeue listener
+    // stays registered for the whole wait instead of firing once. With a
+    // threshold of 2 the draw loop stalled after almost every frame and
+    // drawing never overlapped encoding; measured drain-wait was 33-55%
+    // of total render time. Muxer, bitrate and keyframes are unchanged.
+    // A2: strict backpressure. Resolves only when the encoder queue has
+    // drained to <= maxQueue. The "dequeue" event wakes us early; a short
+    // polling loop covers browsers without the event.
+    // v4.5.1 (speed, modelled on MotionFlow's exportMP4 loop): drain
+    // threshold 6 (was 2), poll 4 ms (was 15 ms), and the dequeue listener
+    // stays registered for the whole wait instead of firing once. With a
+    // threshold of 2 the draw loop stalled after almost every frame and
+    // drawing never overlapped encoding; measured drain-wait was 33-55%
+    // of total render time. Muxer, bitrate and keyframes are unchanged.
+    // v4.5.2 (the "~5th render loads forever" fix): the wait below used
+    // to resolve ONLY on queue-drain or user cancel. If the device codec
+    // errored or stalled while the frame loop was parked here — which is
+    // what a phone hardware encoder does under the codec contention this
+    // app builds up over a session (background preview encodes, the 4K
+    // result player, library preview <video>s) — the queue never drained,
+    // "dequeue" never fired again, and the promise NEVER settled: the
+    // progress froze mid-render, state.rendering stayed true and every
+    // later render was blocked. Reproduced headlessly by fault injection
+    // (5th encoder wedged -> render frozen at frame 46/600 forever).
+    // The wait now also settles when: the encoder's error callback has
+    // fired (opts.getError), the encoder is closed, the queue has not
+    // decreased for 20 s (wedged codec), or 90 s have passed overall.
+    // A wedged render now FAILS cleanly (failure card, state reset)
+    // instead of spinning forever.
+    function waitForEncoderDrain(encoder, maxQueue = 6, opts = {}) {
+      const earlyErr = opts.getError ? opts.getError() : null;
+      if (earlyErr) return Promise.reject(earlyErr);
       if (encoder.encodeQueueSize <= maxQueue) return Promise.resolve();
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         let done = false;
-        const finish = () => { if (!done) { done = true; resolve(); } };
+        const startedAt = performance.now();
+        let lastSize = encoder.encodeQueueSize;
+        let lastProgressAt = startedAt;
+        const STALL_MS = 20000; // no queue decrease for 20s = wedged codec
+        const CAP_MS = 90000;   // absolute backstop for the whole wait
+        const finish = (err) => {
+          if (done) return;
+          done = true;
+          try { encoder.removeEventListener("dequeue", check); } catch (e) { /* ignore */ }
+          if (err) reject(err); else resolve();
+        };
         const check = () => {
           if (done) return;
-          if (encoder.encodeQueueSize <= maxQueue || state.renderCancelRequested) return finish();
-          setTimeout(check, 15);
+          const encErr = opts.getError ? opts.getError() : null;
+          if (encErr) return finish(encErr);
+          try {
+            if (encoder.state === "closed") return finish(new Error("Encoder closed while waiting for it to drain."));
+          } catch (e) { /* state unreadable on some browsers — the stall cap below still applies */ }
+          const size = encoder.encodeQueueSize;
+          if (size <= maxQueue || state.renderCancelRequested) return finish();
+          const now = performance.now();
+          if (size < lastSize) { lastSize = size; lastProgressAt = now; }
+          if (now - lastProgressAt > STALL_MS) {
+            return finish(new Error(`Encoder stopped making progress (queue stuck at ${size} for ${Math.round(STALL_MS / 1000)}s) — the device codec stalled. Nothing is saved from this render; please try again.`));
+          }
+          if (now - startedAt > CAP_MS) {
+            return finish(new Error("Encoder drain timed out — the device codec stalled. Nothing is saved from this render; please try again."));
+          }
+          setTimeout(check, 4);
         };
-        try { encoder.addEventListener("dequeue", check, { once: true }); }
+        try { encoder.addEventListener("dequeue", check); }
         catch (e) { /* dequeue event unsupported — polling still applies */ }
         check();
       });
@@ -7075,8 +7199,15 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       const candidates = format === "WEBM"
         ? ["vp09.00.10.08", "vp09.00.20.08", "vp8"]
         : ["avc1.640034", "avc1.640033", "avc1.64003c", "avc1.640032", "avc1.4d4028", "avc1.42001f"];
-      for (const codec of candidates) {
-        for (const hw of ["prefer-hardware", "prefer-software"]) {
+      // v4.5.1 (speed): hardware pass FIRST across the whole ladder, then
+      // software. The old nesting tried prefer-software for the FIRST codec
+      // before prefer-hardware for the rest \u2014 so on a phone whose hardware
+      // encoder rejects avc1.640034 (High@5.2) but accepts 640033/640032,
+      // the old order silently settled for a SOFTWARE encoder at 4K60
+      // instead of the hardware one a rung lower. Same codecs, same
+      // bitrate, same latencyMode \u2014 only the search order changed.
+      for (const hw of ["prefer-hardware", "prefer-software"]) {
+        for (const codec of candidates) {
           const cfg = { codec, width, height, bitrate, framerate: fps, hardwareAcceleration: hw, latencyMode: "quality" };
           try {
             const support = await VideoEncoder.isConfigSupported(cfg);
@@ -7169,6 +7300,15 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
         for (let f = 0; f < totalFrames; f++) {
           if (state.renderCancelRequested) throw new Error("RENDER_CANCELLED");
           if (encoderError) throw encoderError;
+          // v4.5.2: background callers (Library previews) can be preempted
+          // — when a user render starts, the preview's core throws here,
+          // its encoder is closed by the catch below, and the device codec
+          // is free for the user's render within a frame or two.
+          if (settings.abortCheck && settings.abortCheck()) {
+            const perr = new Error("Preview superseded by a user render");
+            perr.code = "PREEMPTED";
+            throw perr;
+          }
           if (contextLost) throw new Error("Graphics context was lost (webglcontextlost) during rendering.");
 
           const phase = (f / totalFrames) * Math.PI * 2; // periodic → seamless (D)
@@ -7185,8 +7325,8 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
           }
           framesDone = f + 1;
 
-          await waitForEncoderDrain(encoder, 2); // A2
-          if (f % 2 === 1) await new Promise(r => setTimeout(r, 0)); // A3: yield every 2 frames
+          await waitForEncoderDrain(encoder, 6, { getError: () => encoderError }); // A2 (v4.5.1: threshold 6, was 2; v4.5.2: error/stall-aware)
+          if (f % 4 === 3) await new Promise(r => setTimeout(r, 0)); // A3 (v4.5.1: yield every 4 frames, was every 2 — matches MotionFlow)
 
           if (f % 5 === 0 || f === totalFrames - 1) {
             const elapsed = (performance.now() - startedAt) / 1000;
@@ -7197,7 +7337,16 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
             if (onProgress) onProgress(framesDone / totalFrames, framesDone, totalFrames);
           }
         }
-        await encoder.flush();
+        // v4.5.2: flush gets the same protection as the drain — a wedged
+        // codec can leave flush() pending forever; time it out so the
+        // render fails cleanly (the catch below closes the encoder).
+        let flushTimer = null;
+        try {
+          await Promise.race([
+            encoder.flush(),
+            new Promise((_, rej) => { flushTimer = setTimeout(() => rej(new Error("Encoder flush timed out — the device codec stalled. Nothing is saved from this render; please try again.")), 30000); })
+          ]);
+        } finally { if (flushTimer) clearTimeout(flushTimer); }
         if (encoderError) throw encoderError;
       } catch (err) {
         if (err && err.frameNumber === undefined) err.frameNumber = framesDone; // A6
@@ -7307,6 +7456,15 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       state.rendering = true;
       state.renderCancelRequested = false;
       stopPreviewLoop(); // A1
+      // v4.5.2: if a background Library preview is mid-encode, it aborts
+      // itself within a frame or two now that state.rendering is set (its
+      // abortCheck in renderVideoCore). Give it a brief, bounded moment
+      // to close its encoder and release the device codec before this
+      // render configures its own — never an open-ended queue behind
+      // background work: after 2 s the render proceeds regardless.
+      for (let w = 0; state._previewEncoding && w < 20; w++) {
+        await new Promise(r => setTimeout(r, 100));
+      }
       await acquireWakeLock(); // C15
       track.style.display = "block";
       status.style.display = "block";
@@ -7836,6 +7994,8 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       const pending = state.renderQueue.filter(q => q.status === "Waiting");
       if (!pending.length) { showToast("Nothing waiting in the queue."); return; }
       switchTab("export");
+      await acquireWakeLock(); // v4.5.2: one hold across the WHOLE queue, gaps between items included
+      try {
       for (const item of pending) {
         item.status = "Rendering…";
         renderQueueUI();
@@ -7864,6 +8024,9 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
           if (e.message === "RENDER_CANCELLED") break;
         }
         renderQueueUI();
+      }
+      } finally {
+        releaseWakeLock();
       }
       showToast("Batch queue finished");
       buzz([12, 40, 12]);
@@ -8719,6 +8882,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
        at the user's request — a single file only.) */
     async function runFullPipeline() {
       if (state.rendering) return;
+      await acquireWakeLock(); // v4.5.2: hold across render + metadata + embed steps
       switchTab("export");
       const statusBox = document.getElementById("pipelineStatus");
       const setStatus = (html) => {
@@ -8737,7 +8901,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
             { label: "Cancel", value: "cancel" }
           ]
         });
-        if (choice === "cancel" || choice === undefined) { setStatus("Pipeline cancelled before rendering."); return; }
+        if (choice === "cancel" || choice === undefined) { setStatus("Pipeline cancelled before rendering."); releaseWakeLock(); return; }
         if (choice === "recommended") {
           settings.size = "4K"; settings.fps = 30;
           const d2 = getDimensions(settings.ratio, "4K");
@@ -8759,9 +8923,10 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       } catch (err) {
         showRenderFailure(err, settings);
         setStatus(`❌ <b>Pipeline stopped:</b> render failed — ${err && err.message ? err.message : err}`);
+        releaseWakeLock();
         return;
       }
-      if (!result || !result.blob) { setStatus("❌ <b>Pipeline stopped:</b> render was cancelled."); return; }
+      if (!result || !result.blob) { setStatus("❌ <b>Pipeline stopped:</b> render was cancelled."); releaseWakeLock(); return; }
       presentRenderResult(result, settings);
       runRenderQC(settings); // Heavy-2: verdict appears on the result card
 
@@ -8802,6 +8967,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         console.warn("Pipeline embed failed; the plain render stays ready to save:", dlErr);
         setStatus("⚠ Embedding failed on this device — the video above is still ready to save on its own.");
       }
+      releaseWakeLock(); // v4.5.2: pipeline done — screen may sleep again
       buzz(20);
     }
 
@@ -8865,6 +9031,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       const savedPrompt = document.getElementById("promptInput").value;
       let done = 0, failed = 0;
 
+      await acquireWakeLock(); // v4.5.2: one hold across the WHOLE production batch
       for (let i = 0; i < lines.length; i++) {
         const promptText = lines[i];
         try {
@@ -8931,6 +9098,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
           setRow(i, "❌", (err && err.message ? err.message : String(err)).slice(0, 60));
         }
       }
+      releaseWakeLock(); // v4.5.2: batch finished (success or failure) — screen may sleep again
 
       // Restore the user's own work exactly as it was.
       state.params = savedParams;
@@ -9095,6 +9263,11 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
 
     async function generateItemPreview(item) {
       try {
+        // v4.5.2: drop stale jobs. The chain can sit on a job for a
+        // minute or more; if the item was deleted from the Library in
+        // the meantime, encoding its preview would waste the device
+        // codec on a creation that no longer exists.
+        if (!item || !(state.creations || []).some(c => c.id === item.id)) return;
         // v4.4.8: never compete with the live player. A preview encode
         // is 45 frames of renderFrame + WebCodecs work, and EVERY saved
         // creation queues one — every variation click included — so
@@ -9103,26 +9276,44 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         // progressively. Wait until playback pauses (bounded: about a
         // minute, then proceed anyway); the serial chain only defers
         // the preview, it never drops it.
-        for (let waited = 0; state.isPlaying && waited < 120; waited++) {
+        // v4.5.2: the wait also covers user renders — a preview must
+        // never start its encode while a render is running (the old
+        // single post-wait check raced: a job whose wait expired just
+        // before the user hit Render encoded CONCURRENTLY with the
+        // user's 4K60 render, doubling codec pressure on the phone).
+        for (let waited = 0; (state.isPlaying || state.rendering) && waited < 120; waited++) {
           await new Promise(r => setTimeout(r, 500));
           if (!item || item.previewBlob) return;
+          if (!(state.creations || []).some(c => c.id === item.id)) return; // deleted while waiting
         }
         if (item.previewBlob || state.rendering || !("VideoEncoder" in window)) return;
         const scale = 480 / Math.max(item.width || 16, item.height || 9);
         const pw = Math.max(2, Math.round((item.width || 16) * scale / 2) * 2);
         const ph = Math.max(2, Math.round((item.height || 9) * scale / 2) * 2);
-        const result = await renderVideoCore({
-          params: JSON.parse(JSON.stringify(item.params)),
-          ratio: item.ratio, size: item.size,
-          width: pw, height: ph,
-          fps: 15, duration: 3, format: "MP4", fit: "fill"
-        }, null);
+        // v4.5.2: mark the encode so runRender can wait (briefly,
+        // bounded) for the codec to be released, and pass an abortCheck
+        // so a user render starting mid-preview preempts this encode —
+        // user work never queues behind a background preview.
+        state._previewEncoding = true;
+        let result = null;
+        try {
+          result = await renderVideoCore({
+            params: JSON.parse(JSON.stringify(item.params)),
+            ratio: item.ratio, size: item.size,
+            width: pw, height: ph,
+            fps: 15, duration: 3, format: "MP4", fit: "fill",
+            abortCheck: () => state.rendering
+          }, null);
+        } finally {
+          state._previewEncoding = false;
+        }
         if (result && result.blob) {
           item.previewBlob = result.blob;
           await dbPut(item);
           renderLibraryGrid();
         }
       } catch (e) {
+        if (e && e.code === "PREEMPTED") return; // superseded by a user render — silent by design
         console.info("Library preview skipped for", item && item.id, e && e.message);
       }
     }

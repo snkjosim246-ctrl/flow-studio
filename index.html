@@ -1900,7 +1900,7 @@
          the engine parameters together.
        - TRADEMARK_BLOCKLIST (C10): stripped from generated keywords/titles.
        ------------------------------------------------------------------------ */
-    const APP_VERSION = "4.5.5";
+    const APP_VERSION = "4.5.7";
     /* CHANGELOG — v4.5.5: SHUTTERSTOCK CSV EXPORT (user's workflow:
        he renders in small batches of 4-5, they accumulate in the
        Library, and when he is ready — e.g. 30 files — ONE click must
@@ -2201,6 +2201,7 @@
       lastRenderInfo: null,      // { width, height, fps, duration, format, sizeBytes, seamless } for C9
       lastMeta: null,            // last generated metadata (C10 actions)
       renderQueue: [],           // C8 batch queue items
+      batchRendering: false,     // v4.5.7: true while a batch (Library / queue / Production) runs
       libSelectMode: false,      // C11 multi-select
       libSelected: new Set(),
       libSort: "date-desc"
@@ -2220,6 +2221,8 @@
        ========================================================================== */
     const DB_NAME = "FlowStudioDB";
     const STORE_NAME = "creations";
+    // v4.5.7: spill store for finished batch renders (see spillRenderedBlob).
+    const RENDER_STORE = "renderedFiles";
 
     function openDB() {
       // v3.0: an IndexedDB open can HANG forever on real phones (blocked by
@@ -2240,7 +2243,7 @@
         };
         let req;
         try {
-          req = indexedDB.open(DB_NAME, 1);
+          req = indexedDB.open(DB_NAME, 2);
         } catch (e) {
           done(reject, e);
           return;
@@ -2249,6 +2252,9 @@
           const db = e.target.result;
           if (!db.objectStoreNames.contains(STORE_NAME)) {
             db.createObjectStore(STORE_NAME, { keyPath: "id" });
+          }
+          if (!db.objectStoreNames.contains(RENDER_STORE)) {
+            db.createObjectStore(RENDER_STORE, { keyPath: "key" });
           }
         };
         req.onsuccess = () => done(resolve, req.result);
@@ -2303,6 +2309,63 @@
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
+    }
+
+    // v4.5.7: the renderedFiles store — finished batch renders are
+    // spilled here (see spillRenderedBlob) so batch paths hold at most
+    // one rendered file in memory at a time.
+    async function dbPutRendered(key, record) {
+      const db = await openDBShared();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(RENDER_STORE, "readwrite");
+        tx.objectStore(RENDER_STORE).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function dbGetRendered(key) {
+      const db = await openDBShared();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(RENDER_STORE, "readonly");
+        const req = tx.objectStore(RENDER_STORE).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function dbDeleteRendered(key) {
+      const db = await openDBShared();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(RENDER_STORE, "readwrite");
+        tx.objectStore(RENDER_STORE).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function dbClearRendered() {
+      const db = await openDBShared();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(RENDER_STORE, "readwrite");
+        tx.objectStore(RENDER_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    // v4.5.7: persist a finished render's blob to IndexedDB and hand
+    // back a spill key. Batch paths call this the moment a file exists
+    // and then drop their in-memory blob reference: at the forced
+    // 4K·60fps spec one file is ~100 MB+, and holding every finished
+    // file in WebView memory made batches past ~5 files progressively
+    // slower (memory pressure + GC) until the tab crawled. The save
+    // flows read the blob back from here, one file at a time.
+    let _spillSeq = 0;
+    async function spillRenderedBlob(blob, filename) {
+      const key = `r${Date.now().toString(36)}-${++_spillSeq}`;
+      await dbPutRendered(key, { key, blob, filename, size: blob.size, createdAt: Date.now() });
+      return key;
     }
 
     async function dbClear() {
@@ -7128,6 +7191,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       if (!items.length) { showToast("Mark at least one creation first."); return; }
       switchTab("export");
       await acquireWakeLock(); // v4.5.2: one hold across the WHOLE Library batch
+      state.batchRendering = true; // v4.5.7: suspends Library preview encodes for the whole batch
       const files = [];
       let done = 0;
       try {
@@ -7143,7 +7207,17 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
             catch (e) { console.warn("Batch embed skipped:", e); }
           }
           const slug = (item.title || "flow-studio-loop").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "flow-studio-loop";
-          files.push({ blob, filename: `${slug}-${result.width}x${result.height}-${result.fps}fps.${settings.format.toLowerCase()}` });
+          const filename = `${slug}-${result.width}x${result.height}-${result.fps}fps.${settings.format.toLowerCase()}`;
+          // v4.5.7: persist the finished file to IndexedDB NOW and
+          // release the in-memory blob — the pending list keeps only
+          // the spill key, so a batch of any size holds ~one file in
+          // memory. If storage is unavailable the blob stays in memory
+          // for this item, exactly as before.
+          let spillKey = null;
+          try { spillKey = await spillRenderedBlob(blob, filename); }
+          catch (e) { console.warn("Batch spill skipped:", e); }
+          files.push(spillKey ? { spillKey, filename, size: blob.size } : { blob, filename, size: blob.size });
+          blob = null;
           done++;
           showToast(`Rendered ${done} / ${items.length}`);
         } catch (e) {
@@ -7153,11 +7227,14 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       }
       } finally {
         releaseWakeLock();
+        state.batchRendering = false; // v4.5.7
+        resumeLibraryPreviews(); // v4.5.7: latest few creations get their previews now
       }
       if (files.length) {
         // v4.4: all renders are done — NOW the single Save-all action
         // appears (never before, and no pop-up). Nothing has been
-        // downloaded yet; the blobs wait in state._pendingBatch.
+        // downloaded yet; v4.5.7: the files wait in IndexedDB and the
+        // list in state._pendingBatch holds only their spill keys.
         state._pendingBatch = files;
         const area = document.getElementById("batchSaveArea");
         const btn = document.getElementById("btnSaveAllRenders");
@@ -7190,7 +7267,20 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       for (let i = 0; i < pending.length; i++) {
         if (st) st.textContent = `Saving ${i + 1} of ${pending.length}…`;
         try {
-          const how = await saveBlobToDevice(pending[i].blob, pending[i].filename);
+          // v4.5.7: batch renders wait in IndexedDB — fetch this file's
+          // blob back only for its own save, then drop the stored copy,
+          // so saving a long batch also holds ~one file in memory. A
+          // failed save keeps its stored copy (the entry stays pending
+          // below, spill key intact, ready to retry).
+          let entryBlob = pending[i].blob || null;
+          if (!entryBlob && pending[i].spillKey) {
+            const rec = await dbGetRendered(pending[i].spillKey);
+            if (rec && rec.blob) entryBlob = rec.blob;
+          }
+          if (!entryBlob) throw new Error("Rendered file is missing from storage");
+          const how = await saveBlobToDevice(entryBlob, pending[i].filename);
+          entryBlob = null;
+          if (pending[i].spillKey) { try { await dbDeleteRendered(pending[i].spillKey); } catch (e) { /* ignore */ } }
           // v4.4.1: a file that is already on the device is skipped —
           // it counts as done (never re-saved), and the final status
           // below reports how many were skipped.
@@ -7320,7 +7410,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
     }
 
     // A8: render log state + panel refresh.
-    const renderLog = { codec: "—", bitrate: 0, queue: 0, frame: 0, total: 0, fps: 0, error: "—" };
+    const renderLog = { codec: "—", encoder: "—", bitrate: 0, queue: 0, frame: 0, total: 0, fps: 0, error: "—" };
     function updateRenderLog(patch = {}) {
       Object.assign(renderLog, patch);
       const el = document.getElementById("renderLogBody");
@@ -7330,6 +7420,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       el.textContent =
         `Device memory: ${mem}\n` +
         `Codec: ${renderLog.codec}\n` +
+        `Encoder: ${renderLog.encoder}\n` +
         `Bitrate: ${renderLog.bitrate ? (renderLog.bitrate / 1e6).toFixed(1) + " Mbps" : "—"}\n` +
         `Encoder queue size: ${renderLog.queue}\n` +
         `Current frame: ${renderLog.frame} / ${renderLog.total}\n` +
@@ -7577,7 +7668,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       const frameDurationUs = Math.round(1_000_000 / fps);
       const startedAt = performance.now();
       let framesDone = 0;
-      updateRenderLog({ codec: picked.codecString, bitrate, queue: 0, frame: 0, total: totalFrames, fps: 0, error: "—" });
+      updateRenderLog({ codec: picked.codecString, encoder: `${picked.codecString} · ${picked.config.hardwareAcceleration === "prefer-hardware" ? "hardware" : "software"}`, bitrate, queue: 0, frame: 0, total: totalFrames, fps: 0, error: "—" });
 
       try {
         for (let f = 0; f < totalFrames; f++) {
@@ -8218,16 +8309,18 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         status.textContent = item.status;
         row.appendChild(title);
         row.appendChild(status);
-        if (item.url) {
+        if (item.url || item.spillKey) {
           const a = document.createElement("a");
-          a.href = item.url;
+          a.href = item.url || "#";
           a.download = item.fileName;
           a.className = "btn-copy";
           a.style.textDecoration = "none";
           a.textContent = "⬇ Save";
           // v4.4.1: an item whose file already reached the device shows
           // its saved state up front — its Save is inert.
-          if (item.blob && isFlowFileSaved(item.blob, item.fileName)) {
+          // (v4.5.7: a spilled item has no blob in memory — the saved
+          // check keys on filename+size, so the size alone suffices.)
+          if ((item.blob || item.spillKey) && isFlowFileSaved(item.blob || { size: item.size || 0 }, item.fileName)) {
             a.textContent = "Saved ✓";
             a.style.opacity = "0.55";
             item.status = "Saved ✓";
@@ -8237,6 +8330,35 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
           // are dropped by the WebView) — route through the native
           // bridge when it exists; in a browser the anchor works as-is.
           a.addEventListener("click", async (ev) => {
+            // v4.5.7: a spilled item first reloads its blob from
+            // IndexedDB (one file in memory, only for this save). In a
+            // browser the save then goes through downloadBlob, because
+            // the click's default anchor download was pre-empted for
+            // the restore; with the native bridge the normal flow
+            // below takes over unchanged.
+            if (!item.blob && item.spillKey) {
+              ev.preventDefault();
+              try {
+                const rec = await dbGetRendered(item.spillKey);
+                if (!rec || !rec.blob) { showToast("Could not load this video from storage"); return; }
+                item.blob = rec.blob;
+                item.url = URL.createObjectURL(rec.blob);
+                a.href = item.url;
+              } catch (e) { showToast("Could not load this video from storage"); return; }
+              if (!hasNativeSaver()) {
+                if (isFlowFileSaved(item.blob, item.fileName)) {
+                  showToast("Already saved — this file is on your device");
+                  renderQueueUI();
+                  return;
+                }
+                downloadBlob(item.blob, item.fileName);
+                markFlowFileSaved(item.blob, item.fileName);
+                item.status = "Saved ✓";
+                showToast("Saved — check your downloads");
+                renderQueueUI();
+                return;
+              }
+            }
             if (!item.blob) return;
             // v4.4.1: save-once — a saved file never saves again.
             if (isFlowFileSaved(item.blob, item.fileName)) {
@@ -8278,6 +8400,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       if (!pending.length) { showToast("Nothing waiting in the queue."); return; }
       switchTab("export");
       await acquireWakeLock(); // v4.5.2: one hold across the WHOLE queue, gaps between items included
+      state.batchRendering = true; // v4.5.7: suspends Library preview encodes for the whole queue run
       try {
       for (const item of pending) {
         item.status = "Rendering…";
@@ -8297,10 +8420,24 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
               if (emb.embedded) queueBlob = emb.blob;
             } catch (e) { console.warn("Queue metadata embed skipped:", e); }
           }
-          item.url = URL.createObjectURL(queueBlob);
-          item.blob = queueBlob; // v4.4: kept for the native save bridge
           item.fileName = `${(item.settings.title || "flow-loop").toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${result.width}x${result.height}-${result.fps}fps.${item.settings.format.toLowerCase()}`;
           item.status = `Done (${(queueBlob.size / 1048576).toFixed(1)} MB)`;
+          // v4.5.7: spill the finished file to IndexedDB and release
+          // the in-memory blob — a long queue used to keep EVERY
+          // finished file's blob (and object URL) in memory, so later
+          // items rendered under growing memory pressure. The Save
+          // action reloads the blob from storage on demand. If storage
+          // is unavailable, keep the old in-memory behaviour.
+          item.size = queueBlob.size;
+          try {
+            item.spillKey = await spillRenderedBlob(queueBlob, item.fileName);
+            item.blob = null;
+            item.url = null;
+          } catch (e) {
+            console.warn("Queue spill skipped:", e);
+            item.url = URL.createObjectURL(queueBlob);
+            item.blob = queueBlob; // v4.4: kept for the native save bridge
+          }
         } catch (e) {
           item.status = e.message === "RENDER_CANCELLED" ? "Cancelled" : `Failed: ${e.message}`;
           renderQueueUI();
@@ -8310,6 +8447,8 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       }
       } finally {
         releaseWakeLock();
+        state.batchRendering = false; // v4.5.7
+        resumeLibraryPreviews(); // v4.5.7: latest few creations get their previews now
       }
       showToast("Batch queue finished");
       buzz([12, 40, 12]);
@@ -9402,6 +9541,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       let done = 0, failed = 0;
 
       await acquireWakeLock(); // v4.5.2: one hold across the WHOLE production batch
+      state.batchRendering = true; // v4.5.7: suspends Library preview encodes for the whole batch
       for (let i = 0; i < lines.length; i++) {
         const promptText = lines[i];
         try {
@@ -9477,6 +9617,8 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         }
       }
       releaseWakeLock(); // v4.5.2: batch finished (success or failure) — screen may sleep again
+      state.batchRendering = false; // v4.5.7
+      resumeLibraryPreviews(); // v4.5.7: latest few creations get their previews now
 
       // Restore the user's own work exactly as it was.
       state.params = savedParams;
@@ -9634,6 +9776,16 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
        only included if one is currently loaded in the Create tab. */
     let _previewChain = Promise.resolve();
 
+    // v4.5.7: while a batch runs, Library preview encodes are suspended
+    // entirely — generateItemPreview waits, then drops its job while
+    // state.batchRendering is set (a 480p encode starting in the gap
+    // between batch items used to collide with the next item's 4K
+    // render for the device codec). When the batch ends, each batch
+    // path calls this: only the LATEST few creations are re-queued.
+    function resumeLibraryPreviews() {
+      (state.creations || []).slice(0, 3).forEach(c => { if (c && !c.previewBlob) queueItemPreview(c); });
+    }
+
     function queueItemPreview(item) {
       if (!item || item.previewBlob) return;
       _previewChain = _previewChain.then(() => generateItemPreview(item)).catch(() => {});
@@ -9659,12 +9811,12 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         // single post-wait check raced: a job whose wait expired just
         // before the user hit Render encoded CONCURRENTLY with the
         // user's 4K60 render, doubling codec pressure on the phone).
-        for (let waited = 0; (state.isPlaying || state.rendering) && waited < 120; waited++) {
+        for (let waited = 0; (state.isPlaying || state.rendering || state.batchRendering) && waited < 120; waited++) {
           await new Promise(r => setTimeout(r, 500));
           if (!item || item.previewBlob) return;
           if (!(state.creations || []).some(c => c.id === item.id)) return; // deleted while waiting
         }
-        if (item.previewBlob || state.rendering || !("VideoEncoder" in window)) return;
+        if (item.previewBlob || state.rendering || state.batchRendering || !("VideoEncoder" in window)) return;
         const scale = 480 / Math.max(item.width || 16, item.height || 9);
         const pw = Math.max(2, Math.round((item.width || 16) * scale / 2) * 2);
         const ph = Math.max(2, Math.round((item.height || 9) * scale / 2) * 2);
@@ -9726,6 +9878,10 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
     }
 
     window.addEventListener("DOMContentLoaded", async () => {
+      // v4.5.7: spilled batch renders are session state (the pending
+      // lists live in memory), so any records a previous session left
+      // behind are orphans — clear them once at startup.
+      dbClearRendered().catch(() => { /* storage unavailable — spills fall back to memory */ });
       // Load saved settings
       const savedKey = getApiKey();
       if (savedKey) document.getElementById("apiKeyInput").value = savedKey;

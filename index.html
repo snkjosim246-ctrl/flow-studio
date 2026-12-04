@@ -1671,6 +1671,7 @@
           <button class="btn-secondary" id="btnLibClearSelection" style="padding:9px 14px;">Clear</button>
           <button class="btn-secondary" id="btnLibRenderSelected" style="padding:9px 14px;">▶ Render selected</button>
           <button class="btn-secondary" id="btnLibDeleteSelected" style="padding:9px 14px;border-color:#ef4444;color:#fca5a5;">Delete selected</button>
+          <button class="btn-secondary" id="btnLibShutterstockCsv" style="padding:9px 14px;" title="Download one Shutterstock-format CSV covering the selected creations (or the whole Library)">📄 Shutterstock CSV</button>
         </div>
         <div>
           <div class="section-label"><span>Device storage used by this app</span><span class="val" id="storageText">—</span></div>
@@ -1899,7 +1900,27 @@
          the engine parameters together.
        - TRADEMARK_BLOCKLIST (C10): stripped from generated keywords/titles.
        ------------------------------------------------------------------------ */
-    const APP_VERSION = "4.5.4";
+    const APP_VERSION = "4.5.5";
+    /* CHANGELOG — v4.5.5: SHUTTERSTOCK CSV EXPORT (user's workflow:
+       he renders in small batches of 4-5, they accumulate in the
+       Library, and when he is ready — e.g. 30 files — ONE click must
+       produce ONE CSV covering all of them). Shutterstock does NOT
+       read embedded metadata from video files; their route is a CSV
+       uploaded from the Submit page AFTER the videos. The Library
+       gains a "Shutterstock CSV" button that downloads one CSV in
+       Shutterstock's official format (contributor-support sample):
+       header exactly
+         Filename,Description,Keywords,Categories,Editorial,Mature content,Illustration
+       comma-delimited with standard CSV quoting; Keywords (max 50 —
+       the tool's 45 fit) and Categories are comma-separated INSIDE
+       their quoted fields; rows match uploaded files by the EXACT
+       filename the tool saves each video under (the same slug-WxH-
+       fps formula every save path uses); Categories are REQUIRED —
+       2 per row from Shutterstock's official 19-category VIDEO list,
+       picked by a deterministic keyword/title mapping. When creations
+       are selected in the Library the CSV covers the selection,
+       otherwise the whole Library. Nothing else changes: embed,
+       render and metadata generation are untouched. */
     /* CHANGELOG — v4.5.3: SPEED ROUND 2 (user's phone test of v4.5.2
        passed — 30 videos in a row, no hang — and he asked for more
        speed, toward ~3 s per video). Four changes, all measured in the
@@ -6975,6 +6996,125 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       });
     }
 
+    /* ---- v4.5.5: Shutterstock CSV export --------------------------------
+       Shutterstock does NOT read embedded metadata from video files —
+       their route is a CSV uploaded from the Submit page AFTER the
+       videos are uploaded. Format (Shutterstock contributor-support
+       sample, verified 2026-12-04): header exactly
+         Filename,Description,Keywords,Categories,Editorial,Mature content,Illustration
+       comma-delimited, standard CSV quoting (a field containing a
+       comma, quote or newline is wrapped in double quotes and inner
+       quotes are doubled); Keywords are comma-separated INSIDE their
+       field (7 minimum, 50 maximum — the tool's 45 fit); Categories
+       are REQUIRED: 1-2 names from the official list, comma-separated
+       inside their field; each row matches an uploaded file by its
+       EXACT filename. The list below is Shutterstock's VIDEO category
+       list (19 — it differs from the photo list: "Art" not "Arts",
+       "Health care" not "Healthcare/Medical", and no Abstract /
+       Beauty/Fashion / Celebrities / Interiors / Miscellaneous /
+       Parks/Outdoor / Vintage). */
+    const SHUTTERSTOCK_VIDEO_CATEGORIES = [
+      "Animals/Wildlife", "Art", "Backgrounds/Textures", "Buildings/Landmarks",
+      "Business/Finance", "Education", "Food and drink", "Health care",
+      "Holidays", "Industrial", "Nature", "Objects", "People", "Religion",
+      "Science", "Signs/Symbols", "Sports/Recreation", "Technology", "Transportation"
+    ];
+    // Deterministic keyword/title → category rules, checked in order.
+    const SS_CATEGORY_RULES = [
+      ["Animals/Wildlife", /\b(animal|animals|wildlife|bird|birds|fish|dog|cat|cats|dogs|horse|horses|butterfly|insect|insects|pet|pets|lion|tiger|elephant)\b/],
+      ["Nature", /\b(nature|forest|forests|ocean|sea|sky|mountain|mountains|river|lake|leaf|leaves|tree|trees|rain|snow|cloud|clouds|landscape|sunset|sunrise|beach|flower|flowers|garden|waterfall|underwater)\b/],
+      ["Technology", /\b(technology|technologies|digital|data|network|networks|circuit|circuits|computer|computers|futuristic|hud|cyber|software|internet|electronic|electronics|ai|artificial intelligence|robot|robots|screen|screens|code|coding)\b/],
+      ["Business/Finance", /\b(business|finance|financial|corporate|office|money|chart|charts|graph|graphs|graph|growth|marketing|economy|economic|stock market|investment|banking|meeting|presentation)\b/],
+      ["Science", /\b(science|scientific|space|galaxy|galaxies|atom|atoms|molecule|molecules|dna|laboratory|physics|chemistry|planet|planets|star|stars|nebula|astronomy|cell|cells|energy)\b/],
+      ["Health care", /\b(health|healthcare|medical|doctor|doctors|hospital|clinic|patient|patients|medicine|surgery|nurse|nurses|virus|bacteria)\b/],
+      ["Buildings/Landmarks", /\b(building|buildings|city|cityscape|architecture|architectural|landmark|landmarks|skyscraper|skyscrapers|urban|tower|towers|bridge|street|downtown|house|houses)\b/],
+      ["Food and drink", /\b(food|drink|drinks|cooking|kitchen|restaurant|coffee|tea|fruit|fruits|vegetable|vegetables|meal|meals|chef|baking|wine|beer)\b/],
+      ["People", /\b(people|person|man|woman|men|women|child|children|crowd|portrait|portraits|family|friends|team|worker|workers|human|humans)\b/],
+      ["Religion", /\b(religion|religious|church|temple|mosque|prayer|praying|spiritual|faith|god|angel|angels)\b/],
+      ["Sports/Recreation", /\b(sport|sports|football|soccer|basketball|tennis|fitness|gym|running|runner|athlete|athletes|game|games|ball|yoga|exercise)\b/],
+      ["Transportation", /\b(car|cars|train|trains|plane|planes|airplane|vehicle|vehicles|traffic|transport|transportation|road|roads|bicycle|motorcycle|ship|boat|boats|airport|driving)\b/],
+      ["Education", /\b(education|school|schools|book|books|learning|student|students|teacher|teachers|classroom|university|study|studying|library)\b/],
+      ["Holidays", /\b(christmas|holiday|holidays|celebration|celebrations|festival|festivals|new year|birthday|party|fireworks|halloween|easter|valentine|decoration|decorations)\b/],
+      ["Industrial", /\b(factory|factories|industry|industrial|machinery|machine|machines|construction|engineer|engineering|manufacturing|warehouse|equipment|worker safety)\b/],
+      ["Signs/Symbols", /\b(icon|icons|symbol|symbols|sign|signs|logo|logos|arrow|arrows|symbolic)\b/],
+      ["Art", /\b(art|arts|artistic|painting|paintings|drawing|creative|creativity|design|designs|illustration|illustrations|sculpture)\b/],
+      ["Objects", /\b(object|objects|product|products|isolated|tool|tools|device|devices|gadget|gadgets)\b/]
+    ];
+    function shutterstockCategoriesFor(item, meta) {
+      const text = `${(item && item.title) || ""} ${meta && meta.title ? meta.title : ""} ${meta && meta.keywords ? meta.keywords.join(" ") : ""}`.toLowerCase();
+      // Score each rule by how many of its terms actually appear —
+      // the strongest subject wins the primary slot (ties keep the
+      // rule order above, which is subject-first).
+      const scored = [];
+      for (const [name, re] of SS_CATEGORY_RULES) {
+        const hits = text.match(new RegExp(re.source, "g"));
+        if (hits && hits.length) scored.push([name, hits.length]);
+      }
+      scored.sort((a, b) => b[1] - a[1]);
+      const matched = scored.map(([name]) => name);
+      const hasBackground = /\b(background|backgrounds|texture|textures|pattern|patterns|loop|looping|motion|abstract|backdrop|wallpaper)\b/.test(text);
+      let cats;
+      if (matched.length && hasBackground) cats = [matched[0], "Backgrounds/Textures"];
+      else if (matched.length > 1) cats = [matched[0], matched[1]];
+      else if (matched.length === 1) cats = hasBackground ? [matched[0], "Backgrounds/Textures"] : [matched[0]];
+      else cats = ["Backgrounds/Textures"];
+      cats = [...new Set(cats)];
+      // Safety net: only official video categories may ever be emitted.
+      cats = cats.filter(c => SHUTTERSTOCK_VIDEO_CATEGORIES.includes(c));
+      return cats.length ? cats.slice(0, 2) : ["Backgrounds/Textures"];
+    }
+    // The exact filename this creation's video is saved under — the
+    // same slug-WxH-fps formula every save path in this app uses
+    // (single Export, Library batch render, queue, Production).
+    function librarySavedFileName(item) {
+      const slug = (item.title || "flow-studio-loop").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "flow-studio-loop";
+      const ext = String(item.format || "MP4").toLowerCase();
+      return `${slug}-${item.width}x${item.height}-${item.fps}fps.${ext}`;
+    }
+    function ssCsvField(v) {
+      const s = String(v == null ? "" : v);
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    }
+    async function exportShutterstockCsv() {
+      const all = state.creations || [];
+      if (!all.length) { showToast("Library is empty — render a video first."); return; }
+      const selected = all.filter(c => state.libSelected && state.libSelected.has(c.id));
+      const items = selected.length ? selected : all;
+      const lines = ["Filename,Description,Keywords,Categories,Editorial,Mature content,Illustration"];
+      for (const item of items) {
+        let meta = item.metadata || null;
+        if (!meta || !Array.isArray(meta.keywords) || !meta.keywords.length) {
+          try { meta = buildLocalMetadata(item.params || {}, item.prompt || ""); }
+          catch (e) { meta = { title: item.title || "", description: "", keywords: [] }; }
+        }
+        const seen = new Set();
+        const keywords = (meta.keywords || [])
+          .map(k => String(k).trim())
+          .filter(k => { const key = k.toLowerCase(); if (!k || seen.has(key)) return false; seen.add(key); return true; })
+          .slice(0, 50);
+        const description = String(meta.description || "").slice(0, 2000);
+        const cats = shutterstockCategoriesFor(item, meta);
+        lines.push([
+          ssCsvField(librarySavedFileName(item)),
+          ssCsvField(description),
+          ssCsvField(keywords.join(", ")),
+          ssCsvField(cats.join(", ")),
+          "no", "no", "no"
+        ].join(","));
+      }
+      const csv = lines.join("\r\n") + "\r\n";
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const name = "shutterstock-metadata.csv";
+      try {
+        const how = await saveBlobToDevice(blob, name);
+        if (how === "already-saved") downloadBlob(blob, name);
+      } catch (e) {
+        downloadBlob(blob, name);
+      }
+      showToast(`Shutterstock CSV ready — ${items.length} file${items.length === 1 ? "" : "s"} included`);
+      buzz(10);
+    }
+
     /* ---- Library batch render --------------------------------------------
        Renders every marked creation one by one at the CURRENT export
        settings and embeds each creation's saved metadata into its MP4.
@@ -10097,6 +10237,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         renderLibraryGrid();
       });
       document.getElementById("btnLibRenderSelected").addEventListener("click", renderSelectedLibrary);
+      document.getElementById("btnLibShutterstockCsv").addEventListener("click", exportShutterstockCsv);
       document.getElementById("btnLibDeleteSelected").addEventListener("click", async () => {
         if (!state.libSelected.size) { showToast("Nothing selected."); return; }
         const choice = await showChoiceModal({

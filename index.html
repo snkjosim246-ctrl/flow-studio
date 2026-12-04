@@ -1899,7 +1899,7 @@
          the engine parameters together.
        - TRADEMARK_BLOCKLIST (C10): stripped from generated keywords/titles.
        ------------------------------------------------------------------------ */
-    const APP_VERSION = "4.5.3";
+    const APP_VERSION = "4.5.4";
     /* CHANGELOG — v4.5.3: SPEED ROUND 2 (user's phone test of v4.5.2
        passed — 30 videos in a row, no hang — and he asked for more
        speed, toward ~3 s per video). Four changes, all measured in the
@@ -1963,6 +1963,27 @@
        of filtering every drawn primitive; (3) the preview loop no
        longer redraws identical frames while paused or while both
        player tabs are hidden.
+    /* CHANGELOG — v4.5.4: UNIVERSAL METADATA. Jasim found the same file
+       showed title + keywords on Adobe Stock but NO description/keywords
+       on Shutterstock — the embed was written Adobe's way (XMP-first).
+       The embedder now writes the SAME title/description/45 keywords
+       redundantly in every standard location stock ingest pipelines
+       read, regardless of the stock-site selector (the selector only
+       ever shaped title length / keyword counts at generation time;
+       it never changed the embed — now the embed is universal by
+       design): (1) the top-level XMP uuid box (Adobe — unchanged);
+       (2) a second XMP uuid box inside moov; (3) a QuickTime-style
+       moov-level meta box (hdlr + keys + ilst) carrying
+       com.apple.quicktime.title / .description / .keywords — written
+       WITHOUT the 4-byte version/flags header, the classic QuickTime
+       layout ExifTool's Movie>meta parser requires (verified against
+       ExifTool 12.76: with the header it stops at a size-0 "atom");
+       (4) the existing udta>meta/ilst gains the 'desc' and 'keyw'
+       items ffmpeg-family readers map to description/keywords (the
+       old ©des alone was invisible to ffprobe — verified); (5) plain
+       raw-text ©nam/©des/©cmt atoms as direct udta children for the
+       simplest parsers. Verified with ExifTool, ffprobe and MediaInfo:
+       all three now report Title, Description and Keywords.
     /* CHANGELOG — v4.4.5: ADOBE-READABLE XMP IN EVERY MP4. The metadata
        embedder now adds a top-level XMP uuid box (Adobe's ingestion
        reads dc:title / dc:description / dc:subject from that packet)
@@ -8616,9 +8637,12 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
        ©nam = title, ©des = description, ©cmt = keywords, ©too = encoder,
        ©day = date. Stock sites and players read these tags from the file
        itself. v4.4.5 adds the XMP uuid box Adobe Stock actually imports
-       (see _buildXmpUuidBytes below). Safety rule: ANY parse anomaly
-       returns the original blob untouched — this function must never
-       corrupt a finished render. */
+       (see _buildXmpUuidBytes below). v4.5.4 makes the embed universal:
+       the same fields are ALSO written as ilst 'desc'/'keyw' items,
+       plain udta atoms, a QuickTime keys meta box at moov level, and a
+       second XMP uuid inside moov (see the v4.5.4 changelog). Safety
+       rule: ANY parse anomaly returns the original blob untouched —
+       this function must never corrupt a finished render. */
     function _boxTypeAt(b, o) {
       return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
     }
@@ -8684,23 +8708,98 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       }
     }
 
-    function _buildUdtaBytes(meta) {
+    function _metaHdlrBytes() {
       // hdlr body: version/flags(4) + pre_defined(4) + handler "mdir"(4) +
       // reserved(12) + empty name(1) = 25 bytes.
       const hdlrBody = new Uint8Array(25);
       hdlrBody.set([0x6d, 0x64, 0x69, 0x72], 8);
-      const hdlr = concatBytes([_boxHeaderBytes(8 + hdlrBody.length, "hdlr"), hdlrBody]);
+      return concatBytes([_boxHeaderBytes(8 + hdlrBody.length, "hdlr"), hdlrBody]);
+    }
+
+    function _rawUdtaAtomBytes(name, value) {
+      const valBytes = new TextEncoder().encode(String(value == null ? "" : value));
+      return concatBytes([_boxHeaderBytes(8 + valBytes.length, name), valBytes]);
+    }
+
+    function _buildUdtaBytes(meta) {
+      const hdlr = _metaHdlrBytes();
       const keywords = Array.isArray(meta.keywords) ? meta.keywords.join(", ") : String(meta.keywords || "");
       const items = [
         _ilstItemBytes("©nam", meta.title || ""),
         _ilstItemBytes("©des", meta.description || ""),
+        // v4.5.4: ffmpeg-family readers map ilst 'desc' -> description
+        // and 'keyw' -> keywords; the ©des atom alone was invisible to
+        // ffprobe (verified against ffmpeg 8.1.2 / ExifTool 12.76).
+        _ilstItemBytes("desc", meta.description || ""),
         _ilstItemBytes("©cmt", keywords),
+        _ilstItemBytes("keyw", keywords),
         _ilstItemBytes("©too", "Flow Studio"),
         _ilstItemBytes("©day", new Date().toISOString().slice(0, 10))
       ];
       const ilst = concatBytes([_boxHeaderBytes(8 + items.reduce((s, x) => s + x.length, 0), "ilst"), ...items]);
       const metaBox = concatBytes([_boxHeaderBytes(8 + 4 + hdlr.length + ilst.length, "meta"), new Uint8Array(4), hdlr, ilst]);
-      return concatBytes([_boxHeaderBytes(8 + metaBox.length, "udta"), metaBox]);
+      // v4.5.4: plain raw-text atoms as DIRECT udta children — the
+      // classic QuickTime user-data layout the simplest parsers (and
+      // several stock ingest pipelines) read first.
+      const rawAtoms = [
+        _rawUdtaAtomBytes("©nam", meta.title || ""),
+        _rawUdtaAtomBytes("©des", meta.description || ""),
+        _rawUdtaAtomBytes("©cmt", keywords)
+      ];
+      const payload = concatBytes([metaBox, ...rawAtoms]);
+      return concatBytes([_boxHeaderBytes(8 + payload.length, "udta"), payload]);
+    }
+
+    function _keyEntryBytes(namespace, value) {
+      const valBytes = new TextEncoder().encode(String(value == null ? "" : value));
+      const head = new Uint8Array(8);
+      const dv = new DataView(head.buffer);
+      dv.setUint32(0, 8 + valBytes.length, false);
+      for (let i = 0; i < 4; i++) head[4 + i] = namespace.charCodeAt(i) & 0xFF;
+      return concatBytes([head, valBytes]);
+    }
+
+    function _ilstIndexedItemBytes(index, value) {
+      const valBytes = new TextEncoder().encode(String(value == null ? "" : value));
+      const dataHead = new Uint8Array(8);
+      new DataView(dataHead.buffer).setUint32(0, 1, false); // data type 1 = UTF-8, locale 0
+      const dataAtom = concatBytes([_boxHeaderBytes(16 + valBytes.length, "data"), dataHead, valBytes]);
+      const head = new Uint8Array(8);
+      const dv = new DataView(head.buffer);
+      dv.setUint32(0, 8 + dataAtom.length, false);
+      dv.setUint32(4, index, false); // item "type" = 1-based index into the keys box
+      return concatBytes([head, dataAtom]);
+    }
+
+    // v4.5.4: QuickTime-style moov-level meta box — hdlr + keys + ilst
+    // carrying com.apple.quicktime.title / .description / .keywords,
+    // the layout Apple-ecosystem tools and ExifTool's Keys machinery
+    // read. NOTE: unlike the udta>meta box above, this one is written
+    // WITHOUT the 4-byte version/flags header (classic QuickTime meta
+    // layout): ExifTool's Movie>meta parser starts reading atoms at
+    // offset 0, so the header would present as a size-0 atom and stop
+    // it (verified against ExifTool 12.76). ffprobe/MediaInfo read
+    // this box fine either way; their fields come from udta regardless.
+    function _buildQtKeysMetaBytes(meta) {
+      const keywords = _metaKeywordList(meta).join(", ");
+      const hdlr = _metaHdlrBytes();
+      const keyEntries = [
+        _keyEntryBytes("mdta", "com.apple.quicktime.title"),
+        _keyEntryBytes("mdta", "com.apple.quicktime.description"),
+        _keyEntryBytes("mdta", "com.apple.quicktime.keywords")
+      ];
+      const countBytes = new Uint8Array(4);
+      new DataView(countBytes.buffer).setUint32(0, keyEntries.length, false);
+      const keysPayload = concatBytes([new Uint8Array(4), countBytes, ...keyEntries]);
+      const keys = concatBytes([_boxHeaderBytes(8 + keysPayload.length, "keys"), keysPayload]);
+      const items = [
+        _ilstIndexedItemBytes(1, meta.title || ""),
+        _ilstIndexedItemBytes(2, meta.description || ""),
+        _ilstIndexedItemBytes(3, keywords)
+      ];
+      const ilst = concatBytes([_boxHeaderBytes(8 + items.reduce((s, x) => s + x.length, 0), "ilst"), ...items]);
+      const payload = concatBytes([hdlr, keys, ilst]);
+      return concatBytes([_boxHeaderBytes(8 + payload.length, "meta"), payload]);
     }
 
     function _metaKeywordList(meta) {
@@ -8758,17 +8857,26 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
           child += cs.size;
         }
         const udta = _buildUdtaBytes(meta);
+        const qtMeta = _buildQtKeysMetaBytes(meta);
         const xmpUuid = _buildXmpUuidBytes(meta);
-        const finalMoovEnd = moovEnd + udta.length;
-        const out = new Uint8Array(buf.length + udta.length + xmpUuid.length);
+        // v4.5.4: everything that grows moov travels as ONE payload, so
+        // the two chunk-offset passes below stay exactly as proven:
+        // pass 1 shifts chunk offsets >= the old moov end by the payload
+        // size; pass 2 shifts offsets >= the new moov end by the
+        // top-level XMP uuid size. The payload is udta + the QuickTime
+        // keys meta box + a second XMP uuid INSIDE moov (for parsers
+        // that only look for the packet there).
+        const moovPayload = concatBytes([udta, qtMeta, xmpUuid]);
+        const finalMoovEnd = moovEnd + moovPayload.length;
+        const out = new Uint8Array(buf.length + moovPayload.length + xmpUuid.length);
         out.set(buf.subarray(0, moovEnd), 0);
-        out.set(udta, moovEnd);
+        out.set(moovPayload, moovEnd);
         out.set(buf.subarray(moovEnd), finalMoovEnd + xmpUuid.length);
         // The XMP uuid sits at TOP level, immediately after moov.
         out.set(xmpUuid, finalMoovEnd);
         // Grow moov's size field (32-bit, or 64-bit largesize as found).
         const dv = new DataView(out.buffer);
-        const newMoovSize = moovSize + udta.length;
+        const newMoovSize = moovSize + moovPayload.length;
         if (moovHeader === 16) {
           dv.setUint32(moovStart + 8, Math.floor(newMoovSize / 4294967296), false);
           dv.setUint32(moovStart + 12, newMoovSize >>> 0, false);
@@ -8780,7 +8888,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         // decode as garbage even though their box sizes still tile. The
         // udta growth shifts everything past the old moov end; the uuid
         // box then shifts everything past the enlarged moov end.
-        _adjustChunkOffsets(out, moovStart + moovHeader, moovStart + newMoovSize, moovEnd, udta.length, dv);
+        _adjustChunkOffsets(out, moovStart + moovHeader, moovStart + newMoovSize, moovEnd, moovPayload.length, dv);
         _adjustChunkOffsets(out, moovStart + moovHeader, moovStart + newMoovSize, finalMoovEnd, xmpUuid.length, dv);
         // Sanity: re-walk the output's top-level boxes — they must tile the
         // file exactly, otherwise keep the original render.

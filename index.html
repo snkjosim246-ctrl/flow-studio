@@ -6102,7 +6102,8 @@ Reply with ONLY a JSON object — no markdown fences, no commentary:
         ["grid", /\bgrid\b|blueprint|checkerboard/],
         ["fluid", /smoke|ink in water|fluid|liquid/],
         ["ribbons", /silk ribbons?|copper ribbons?|golden ribbons?|metallic ribbons?|flowing ribbons?|ribbon background|ribbons background/],
-        ["gradient flow", /aurora|northern lights|gradient flow|flowing gradient|silk/]
+        ["aurora", /aurora|northern lights/],
+        ["gradient flow", /gradient flow|flowing gradient|silk/]
       ];
       for (const [name, re] of rules) if (re.test(p)) return name;
       return null;
@@ -6227,6 +6228,12 @@ Reply with ONLY a JSON object — no markdown fences, no commentary:
         const after = clean.slice(best.idx, best.idx + 26);
         if (/\b(dark|deep)\b/.test(before)) { const h = hexToHsl(prim); prim = hslToHex(h.h, h.s, Math.max(10, h.l - 16)); const h2 = hexToHsl(sec); sec = hslToHex(h2.h, h2.s, Math.max(8, h2.l - 12)); }
         if ((/\b(light|soft|pastel|pale)\b/.test(before) || /\bpastel\b/.test(after)) && hexToHsl(prim).l < 90) { const h = hexToHsl(prim); prim = hslToHex(h.h, Math.min(h.s, 65), Math.min(86, h.l + 20)); const ha = hexToHsl(acc); acc = hslToHex(ha.h, Math.min(ha.s, 65), Math.min(90, ha.l + 14)); }
+        /* Global dark mood: "dark" anywhere in the prompt (not just
+           glued to the colour word) deepens the whole palette — before
+           this, "purple waves, dark background" rendered at full
+           mid-purple brightness because only the bg hex was dark. */
+        const globalDark = /\b(dark|deep|midnight)\b/.test(clean) && !neg.noDark && !/\b(light|pastel)\b/.test(clean);
+        if (globalDark) { const dp = hexToHsl(prim); prim = hslToHex(dp.h, dp.s, Math.max(18, dp.l - 18)); const ds = hexToHsl(sec); sec = hslToHex(ds.h, ds.s, Math.max(12, ds.l - 12)); const da = hexToHsl(acc); acc = hslToHex(da.h, da.s, Math.max(52, da.l - 22)); }
         next.primaryColor = prim; next.secondaryColor = sec; next.accentColor = acc;
         const lightMood = neg.noDark || /\blight\b/.test(clean) || /\bpastel\b/.test(clean);
         if (lightMood && !/\bdark background\b/.test(clean)) {
@@ -6236,6 +6243,14 @@ Reply with ONLY a JSON object — no markdown fences, no commentary:
         } else if (/\bblack\b/.test(clean) && !neg.excluded.has("black") && best.key !== "black") {
           next.bgColor = "#050505";
         } else next.bgColor = pal.bg;
+        /* Second colour naming a surface ("dark teal water", "blue
+           night sky") paints the stage with ITS palette — before this,
+           a second colour family was silently dropped and the stage
+           stayed the first colour's neutral dark. */
+        if (second && !lightMood) {
+          const afterSecond = clean.slice(second.idx, second.idx + 30);
+          if (/\b(water|sea|ocean|sky|deep|night)\b/.test(afterSecond)) next.bgColor = (FLOW_FALLBACK_PALETTES[second.key] || pal).bg;
+        }
         if (/\bwarm\b/.test(clean) && best.key !== "gold" && best.key !== "amber") { /* warm mood tints the accent */ const hw = hexToHsl(next.accentColor); next.accentColor = hslToHex(45, Math.max(hw.s, 60), Math.min(78, Math.max(hw.l, 55))); }
       }
 
@@ -6463,7 +6478,8 @@ PATTERN SELECTION — choose "pattern" by the DOMINANT SHAPE or STRUCTURE named 
 - woven / mesh / fabric / textile → "mesh"
 - regular grid / blueprint grid → "grid"
 - smoke / ink in water / fluid / liquid → "fluid"
-- aurora / northern lights / flowing gradient / silk → "gradient flow"
+- aurora / northern lights → "aurora"
+- flowing gradient / silk → "gradient flow"
 User prompt: ${prompt}`;
     }
 
@@ -6607,7 +6623,16 @@ User prompt: ${prompt}`;
          are swept OUT of every role holding their family — never applied
          (before this, "remove the purple" SET the background purple). */
       const neg = flowNegScan(p);
-      const clean = neg.cleaned;
+      /* Swap phrasing: "pink instead of purple", "replace purple with
+         pink", "change purple to pink" — the OLD colour is excluded
+         exactly like a remove-cue, and blanked from the scanned text so
+         the colour finder can never pick it as the replacement. */
+      const swapOut = new Set();
+      for (const m of p.matchAll(/\b([a-z]+)\s+(?:instead of|rather than)\s+(?:the\s+)?([a-z]+)\b/g)) if (FLOW_COLOR_NAMES.includes(m[2])) swapOut.add(m[2] === "gray" ? "grey" : m[2]);
+      for (const m of p.matchAll(/\b(?:replace|change|swap|switch)\s+(?:the\s+)?([a-z]+)\s+(?:with|to|for)\s+(?:the\s+)?([a-z]+)\b/g)) if (FLOW_COLOR_NAMES.includes(m[1])) swapOut.add(m[1] === "gray" ? "grey" : m[1]);
+      swapOut.forEach(n => neg.excluded.add(n));
+      let clean = neg.cleaned;
+      swapOut.forEach(n => { clean = clean.replace(new RegExp("\\b" + n + "\\b", "g"), s => " ".repeat(s.length)); });
       const found = flowFindColorFirst(clean);
       let color = found ? found.hex : null;
       /* Shade words next to the named colour adjust it: "soft pink" must
@@ -8156,7 +8181,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
             // the failed settings are the current ones (main render button).
             status.textContent = "Hardware encoder unavailable — using the compatibility renderer (may cap at 3840px)…";
             updateRenderLog({ error: `Fallback to legacy renderer: ${coreErr.message}` });
-            const blob = await legacyMediaRecorderRender();
+            const blob = await legacyMediaRecorderRender(settings);
             return { blob, width: settings.width, height: settings.height, fps: settings.fps, duration: settings.duration, format: settings.format, frames: 0, legacy: true };
           }
           throw coreErr;
@@ -8322,7 +8347,7 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
     // vs the v2 engine: it records in real time via MediaRecorder and caps
     // the recording buffer at 3840px, so it is never chosen silently for
     // normal renders — the UI announces when it is being used.
-    async function legacyMediaRecorderRender() {
+    async function legacyMediaRecorderRender(settings = null) {
       const btn = document.getElementById("btnRenderVideo");
       const track = document.getElementById("renderProgressTrack");
       const fill = document.getElementById("renderProgressFill");
@@ -8361,8 +8386,11 @@ Return ONLY updated JSON with the exact same keys: title, pattern, bgColor, prim
       status.style.display = "block";
       fill.style.width = "0%";
 
-      const fps = state.exportFps;
-      const dur = state.exportDuration;
+      /* Honour the caller's settings (a Test render is exactly 2 s) —
+         before this, the fallback ignored them and recorded the full
+         export duration, so a 2 s test came back many times longer. */
+      const fps = (settings && settings.fps) || state.exportFps;
+      const dur = (settings && settings.duration) || state.exportDuration;
       const totalFrames = fps * dur;
       const stream = offCanvas.captureStream(fps);
       const bitrate = Math.min(45_000_000, Math.round(recW * recH * fps * 0.22));

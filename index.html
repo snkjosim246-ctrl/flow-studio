@@ -6096,7 +6096,7 @@ Reply with ONLY a JSON object — no markdown fences, no commentary:
         ["chevron", /chevron|zigzag|zig zag/],
         ["bars", /metallic bars|equalizer|equaliser|piano bars|vertical bars|metal bars|chrome bars/],
         ["dot matrix", /dot matrix|halftone|dotted grid|dot grid|matrix of dots/],
-        ["particles", /particles|dust|sparks|embers|bokeh/],
+        ["particles", /particles|dust|sparks|embers|bokeh|snowfall|snowflakes?|\bsnow\b/],
         ["waves", /\bwaves\b|ocean|water surface|rolling hills/],
         ["mesh", /woven|mesh|fabric|textile|linen|weave|knit/],
         ["grid", /\bgrid\b|blueprint|checkerboard/],
@@ -6108,41 +6108,142 @@ Reply with ONLY a JSON object — no markdown fences, no commentary:
       return null;
     }
 
+    /* Re-audit batch 4: shared prompt scan for the offline parser and the
+       local refine. A colour named under no / not / without / never /
+       remove is EXCLUDED — collected here and blanked from the text every
+       later matcher sees, so a negated colour can never be applied (the
+       old substring chain applied "no purple"'s purple and "no green"'s
+       green, and had no pink / red / white branches at all). */
+    const FLOW_COLOR_NAMES = ["white", "black", "grey", "gray", "silver", "red", "crimson", "maroon", "orange", "amber", "gold", "golden", "yellow", "cream", "beige", "peach", "coral", "pink", "rose", "magenta", "purple", "violet", "lavender", "indigo", "navy", "blue", "sky", "cyan", "teal", "turquoise", "mint", "emerald", "green", "lime", "olive", "brown"];
+    function flowNegScan(p) {
+      const words = []; const re = /[a-z']+/g; let m;
+      while ((m = re.exec(p)) !== null) words.push({ w: m[0], i: m.index, e: m.index + m[0].length });
+      const CUES = new Set(["no", "not", "without", "never", "dont", "don't", "remove", "removed", "exclude", "excluding"]);
+      const FILL = new Set(["the", "a", "an", "any", "all", "of", "and", "or", "colours", "colors", "colour", "color", "background", "bg", "tones", "tone", "shades", "shade"]);
+      const excluded = new Set(); let noDark = false, noLight = false;
+      const spans = [];
+      for (let k = 0; k < words.length; k++) {
+        if (!CUES.has(words[k].w)) continue;
+        let j = k + 1, last = k;
+        while (j < words.length && j <= k + 8) {
+          const w = words[j].w;
+          if (FLOW_COLOR_NAMES.includes(w)) { excluded.add(w === "gray" ? "grey" : w); last = j; j++; continue; }
+          if (w === "dark") { noDark = true; last = j; j++; continue; }
+          if (w === "light" || w === "bright") { noLight = true; last = j; j++; continue; }
+          if (FILL.has(w)) { last = j; j++; continue; }
+          break;
+        }
+        if (last > k) spans.push([words[k].i, words[last].e]);
+      }
+      let cleaned = p;
+      spans.sort((a, b) => b[0] - a[0]).forEach(([a, b]) => { cleaned = cleaned.slice(0, a) + " ".repeat(b - a) + cleaned.slice(b); });
+      return { excluded, noDark, noLight, cleaned };
+    }
+    const FLOW_FALLBACK_PALETTES = {
+      white: { p: "#f8fafc", s: "#cbd5e1", a: "#ffffff", bg: "#0b1120" },
+      black: { p: "#e5e5e5", s: "#737373", a: "#fafafa", bg: "#000000" },
+      grey: { p: "#d4d4d8", s: "#52525b", a: "#f4f4f5", bg: "#141417" },
+      silver: { p: "#e2e8f0", s: "#94a3b8", a: "#f8fafc", bg: "#111318" },
+      red: { p: "#ef4444", s: "#991b1b", a: "#fca5a5", bg: "#0d0505" },
+      crimson: { p: "#dc143c", s: "#7f1d2d", a: "#fda4af", bg: "#12050a" },
+      maroon: { p: "#991b1b", s: "#450a0a", a: "#b91c1c", bg: "#0d0303" },
+      orange: { p: "#f97316", s: "#c2410c", a: "#fdba74", bg: "#140a03" },
+      amber: { p: "#f59e0b", s: "#b45309", a: "#fde68a", bg: "#171006" },
+      gold: { p: "#f59e0b", s: "#b45309", a: "#fde68a", bg: "#171006" },
+      yellow: { p: "#eab308", s: "#a16207", a: "#fef08a", bg: "#141103" },
+      cream: { p: "#fef3c7", s: "#fde68a", a: "#fffbeb", bg: "#171106" },
+      beige: { p: "#d6c7a8", s: "#a68a5b", a: "#f5efe0", bg: "#14100a" },
+      peach: { p: "#fdba74", s: "#fb923c", a: "#ffedd5", bg: "#170d04" },
+      coral: { p: "#fb7185", s: "#e11d48", a: "#fecdd3", bg: "#170610" },
+      pink: { p: "#ec4899", s: "#be185d", a: "#f9a8d4", bg: "#1d0a14" },
+      rose: { p: "#f43f5e", s: "#be123c", a: "#fda4af", bg: "#180510" },
+      magenta: { p: "#d946ef", s: "#a21caf", a: "#f0abfc", bg: "#150418" },
+      purple: { p: "#a855f7", s: "#6d28d9", a: "#c4b5fd", bg: "#0e0821" },
+      violet: { p: "#8b5cf6", s: "#6d28d9", a: "#ddd6fe", bg: "#0d0721" },
+      lavender: { p: "#a78bfa", s: "#7c3aed", a: "#ede9fe", bg: "#0e0a1f" },
+      indigo: { p: "#6366f1", s: "#3730a3", a: "#a5b4fc", bg: "#080818" },
+      navy: { p: "#3b5bdb", s: "#1e3a8a", a: "#93c5fd", bg: "#050914" },
+      blue: { p: "#0ab9f5", s: "#1d4ed8", a: "#7dd3fc", bg: "#061024" },
+      sky: { p: "#38bdf8", s: "#0284c7", a: "#bae6fd", bg: "#04121f" },
+      cyan: { p: "#06b6d4", s: "#0e7490", a: "#a5f3fc", bg: "#04141a" },
+      teal: { p: "#14b8a6", s: "#0f766e", a: "#99f6e4", bg: "#04120f" },
+      turquoise: { p: "#2dd4bf", s: "#0d9488", a: "#99f6e4", bg: "#041411" },
+      mint: { p: "#6ee7b7", s: "#059669", a: "#d1fae5", bg: "#04140d" },
+      emerald: { p: "#10b981", s: "#065f46", a: "#6ee7b7", bg: "#051711" },
+      green: { p: "#22c55e", s: "#15803d", a: "#86efac", bg: "#061408" },
+      lime: { p: "#84cc16", s: "#4d7c0f", a: "#d9f99d", bg: "#0d1403" },
+      olive: { p: "#84cc16", s: "#3f6212", a: "#bef264", bg: "#101203" },
+      brown: { p: "#b45309", s: "#78350f", a: "#d6c7a8", bg: "#120a04" }
+    };
+
     // Offline / No-key smart fallback parser so app always works out of the box
     function localFallbackParams(promptText, baseParams = SAMPLE_PARAMS) {
       const p = promptText.toLowerCase();
       const next = { ...baseParams };
+      const neg = flowNegScan(p);
+      const clean = neg.cleaned;
       // v3.0.1: the shared shape helper decides first — the exact same
       // helper the sanitize cross-check uses, so fallback and AI-override
-      // can never disagree about what a prompt's shape means.
-      const mappedPattern = patternFromPrompt(promptText);
+      // can never disagree about what a prompt's shape means. It now reads
+      // the negation-cleaned text, so a shape named under "no" can't win.
+      const mappedPattern = patternFromPrompt(clean);
       if (mappedPattern) next.pattern = mappedPattern;
       // Legacy extras for engines the helper never returns (it only fires
       // on an explicitly named dominant shape).
-      else if (p.includes("marble")) next.pattern = "marble";
-      else if (p.includes("hexagon") || p.includes("honeycomb")) next.pattern = "hexagon";
-      else if (p.includes("flowing line") || p.includes("minimal line") || p.includes("line art")) next.pattern = "lines";
-      else if (p.includes("glass") || p.includes("crystal") || p.includes("prism")) next.pattern = "glass";
-      else if (p.includes("fog") || p.includes("mist")) next.pattern = "smoke";
-      else if (p.includes("geometric") || p.includes("shape")) next.pattern = "shapes";
-      else if (p.includes("sparkle") || p.includes("glitter") || p.includes("twinkle")) next.pattern = "sparkle";
-      else if (p.includes("particle") || p.includes("snow") || p.includes("star")) next.pattern = "particles";
-      else if (p.includes("wave")) next.pattern = "waves";
-      else if (p.includes("network") || p.includes("connect")) next.pattern = "plexus";
-      else if (p.includes("streak") || p.includes("light beam") || p.includes("laser")) next.pattern = "streaks";
-      else if (p.includes("gradient") || p.includes("glow")) next.pattern = "gradient flow";
-      else if (p.includes("grid") || p.includes("cyber") || p.includes("matrix")) next.pattern = "grid";
-      else if (p.includes("party")) next.pattern = "confetti";
+      else if (clean.includes("marble")) next.pattern = "marble";
+      else if (clean.includes("hexagon") || clean.includes("honeycomb")) next.pattern = "hexagon";
+      else if (clean.includes("flowing line") || clean.includes("minimal line") || clean.includes("line art")) next.pattern = "lines";
+      else if (clean.includes("glass") || clean.includes("crystal") || clean.includes("prism")) next.pattern = "glass";
+      else if (clean.includes("fog") || clean.includes("mist")) next.pattern = "smoke";
+      else if (clean.includes("geometric") || clean.includes("shape")) next.pattern = "shapes";
+      else if (clean.includes("sparkle") || clean.includes("glitter") || clean.includes("twinkle")) next.pattern = "sparkle";
+      else if (clean.includes("particle") || clean.includes("snow") || clean.includes("star")) next.pattern = "particles";
+      else if (clean.includes("wave")) next.pattern = "waves";
+      else if (clean.includes("network") || clean.includes("connect")) next.pattern = "plexus";
+      else if (clean.includes("streak") || clean.includes("light beam") || clean.includes("laser")) next.pattern = "streaks";
+      else if (clean.includes("gradient") || clean.includes("glow")) next.pattern = "gradient flow";
+      else if (clean.includes("grid") || clean.includes("cyber") || clean.includes("matrix")) next.pattern = "grid";
+      else if (clean.includes("party")) next.pattern = "confetti";
 
-      if (p.includes("blue") || p.includes("cyan")) { next.primaryColor = "#0ab9f5"; next.bgColor = "#061024"; next.accentColor = "#7dd3fc"; }
-      else if (p.includes("purple") || p.includes("violet")) { next.primaryColor = "#a855f7"; next.bgColor = "#0e0821"; next.accentColor = "#0ab9f5"; }
-      else if (p.includes("gold") || p.includes("warm") || p.includes("amber")) { next.primaryColor = "#f59e0b"; next.bgColor = "#171006"; next.accentColor = "#fde68a"; }
-      else if (p.includes("green") || p.includes("emerald")) { next.primaryColor = "#10b981"; next.bgColor = "#051711"; next.accentColor = "#6ee7b7"; }
-      else if (p.includes("monochrome") || p.includes("grey") || p.includes("charcoal")) { next.primaryColor = "#d4d4d8"; next.bgColor = "#141417"; next.accentColor = "#f4f4f5"; }
+      /* Colours: earliest non-excluded mention wins the primary role;
+         shade words next to it (dark / deep / light / soft / pastel)
+         adjust it; "light" mood or an excluded dark switches the stage
+         to a light tint of the same family; an explicit black stage
+         stays black; a white subject borrows the next colour's stage. */
+      let best = null, second = null;
+      for (const name of FLOW_COLOR_NAMES) {
+        const key = name === "gray" ? "grey" : (name === "golden" ? "gold" : name);
+        if (neg.excluded.has(key) || neg.excluded.has(name)) continue;
+        const idx = clean.search(new RegExp("\\b" + name + "\\b"));
+        if (idx < 0) continue;
+        if (!best || idx < best.idx) { second = best; best = { key, idx }; }
+        else if (!second || idx < second.idx) second = { key, idx };
+      }
+      if (/\bmonochrome\b/.test(clean) && !best) best = { key: "grey", idx: 0 };
+      if (best) {
+        const pal = FLOW_FALLBACK_PALETTES[best.key] || FLOW_FALLBACK_PALETTES.grey;
+        let prim = pal.p, sec = pal.s, acc = pal.a;
+        const before = clean.slice(Math.max(0, best.idx - 22), best.idx);
+        const after = clean.slice(best.idx, best.idx + 26);
+        if (/\b(dark|deep)\b/.test(before)) { const h = hexToHsl(prim); prim = hslToHex(h.h, h.s, Math.max(10, h.l - 16)); const h2 = hexToHsl(sec); sec = hslToHex(h2.h, h2.s, Math.max(8, h2.l - 12)); }
+        if ((/\b(light|soft|pastel|pale)\b/.test(before) || /\bpastel\b/.test(after)) && hexToHsl(prim).l < 90) { const h = hexToHsl(prim); prim = hslToHex(h.h, Math.min(h.s, 65), Math.min(86, h.l + 20)); const ha = hexToHsl(acc); acc = hslToHex(ha.h, Math.min(ha.s, 65), Math.min(90, ha.l + 14)); }
+        next.primaryColor = prim; next.secondaryColor = sec; next.accentColor = acc;
+        const lightMood = neg.noDark || /\blight\b/.test(clean) || /\bpastel\b/.test(clean);
+        if (lightMood && !/\bdark background\b/.test(clean)) {
+          const hb = hexToHsl(pal.p); next.bgColor = hslToHex(hb.h, Math.min(hb.s, 55), 93);
+        } else if (best.key === "white" && second) {
+          next.bgColor = (FLOW_FALLBACK_PALETTES[second.key] || pal).bg;
+        } else if (/\bblack\b/.test(clean) && !neg.excluded.has("black") && best.key !== "black") {
+          next.bgColor = "#050505";
+        } else next.bgColor = pal.bg;
+        if (/\bwarm\b/.test(clean) && best.key !== "gold" && best.key !== "amber") { /* warm mood tints the accent */ const hw = hexToHsl(next.accentColor); next.accentColor = hslToHex(45, Math.max(hw.s, 60), Math.min(78, Math.max(hw.l, 55))); }
+      }
 
-      if (p.includes("slow")) next.speed = 1;
-      if (p.includes("fast")) next.speed = 2;
-      if (p.includes("bright")) next.lighting = Math.min(1, (next.lighting || 0.7) + 0.2);
+      if (clean.includes("slow")) next.speed = 1;
+      if (clean.includes("fast")) next.speed = 2;
+      if (/\bvery fast|super fast|rapid\b/.test(clean)) next.speed = 3;
+      if (/\bbright\b/.test(clean) && !neg.noLight) next.lighting = Math.min(1, (next.lighting || 0.7) + 0.2);
+      if (/\b(dim|moody)\b/.test(clean)) next.lighting = Math.max(0.2, (next.lighting || 0.7) - 0.15);
 
       const words = promptText.replace(/[^a-zA-Z0-9 ]/g, "").split(/\s+/).filter(Boolean).slice(0, 4);
       next.title = words.length ? words.map(w => w[0].toUpperCase() + w.slice(1)).join(" ") : "Seamless Motion Loop";
@@ -6447,6 +6548,7 @@ User prompt: ${prompt}`;
         state.isCustom = true;
         state.currentTime = 0;
         syncControlsFromParams();
+        renderPaletteUI(); // re-audit batch 4: palette swatches must show the NEW creation's colours, not the previous one's
         updateSeedUI();
         updatePreviewAspect();
         await saveCurrentCreation(prompt);
@@ -6464,6 +6566,7 @@ User prompt: ${prompt}`;
         state.isCustom = true;
         state.currentTime = 0;
         syncControlsFromParams();
+        renderPaletteUI();
         updateSeedUI();
         updatePreviewAspect();
         await saveCurrentCreation(prompt);
@@ -6484,19 +6587,74 @@ User prompt: ${prompt}`;
       }
       return null;
     }
+    /* Re-audit batch 4: earliest-mention colour finding (text order, not
+       dictionary order) so the colour the user named FIRST is the one
+       that applies. */
+    function flowFindColorFirst(p) {
+      const hex = p.match(/#([0-9a-f]{6})\b/) || p.match(/#([0-9a-f]{3})\b/);
+      if (hex) { let h = hex[1]; if (h.length === 3) h = h.split('').map(c => c + c).join(''); return { hex: '#' + h.toLowerCase(), name: null }; }
+      let best = null;
+      for (const w of Object.keys(FLOW_COLOR_WORDS)) {
+        const idx = p.search(new RegExp('\\b' + w + '\\b'));
+        if (idx >= 0 && (!best || idx < best.idx)) best = { idx, hex: FLOW_COLOR_WORDS[w].toLowerCase(), name: w };
+      }
+      return best;
+    }
     function flowRefineLocal(rawText) {
       const p = ' ' + String(rawText || '').toLowerCase() + ' ';
       const applied = [];
-      const color = flowFindColor(p);
+      /* Negation first: colours named under remove / no / not / without
+         are swept OUT of every role holding their family — never applied
+         (before this, "remove the purple" SET the background purple). */
+      const neg = flowNegScan(p);
+      const clean = neg.cleaned;
+      const found = flowFindColorFirst(clean);
+      let color = found ? found.hex : null;
+      /* Shade words next to the named colour adjust it: "soft pink" must
+         stay soft — the raw table pink is a light red-pink that the
+         exclusion sweep below would otherwise deepen into red. */
+      if (found && found.name && typeof found.idx === 'number') {
+        const around = clean.slice(Math.max(0, found.idx - 20), found.idx + found.name.length + 14);
+        const cH = hexToHsl(color);
+        if (/\b(soft|light|pastel|pale)\b/.test(around)) color = hslToHex(cH.h, Math.max(30, cH.s - 18), Math.min(88, cH.l + 16));
+        else if (/\b(dark|deep)\b/.test(around)) color = hslToHex(cH.h, cH.s, Math.max(10, cH.l - 16));
+      }
       if (color) {
-        if (/background|\bbg\b/.test(p)) { state.params.bgColor = color; applied.push('background → ' + color); }
-        if (/primary/.test(p)) { state.params.primaryColor = color; applied.push('primary → ' + color); }
-        if (/secondary/.test(p)) { state.params.secondaryColor = color; applied.push('secondary → ' + color); }
-        if (/accent/.test(p) || !applied.length) { state.params.accentColor = color; applied.push('accent → ' + color); }
+        if (/background|\bbg\b/.test(clean)) { state.params.bgColor = color; applied.push('background → ' + color); }
+        if (/primary/.test(clean)) { state.params.primaryColor = color; applied.push('primary → ' + color); }
+        if (/secondary/.test(clean)) { state.params.secondaryColor = color; applied.push('secondary → ' + color); }
+        if (/accent/.test(clean) || !applied.length) { state.params.accentColor = color; applied.push('accent → ' + color); }
         state.isCustom = true;
         renderPaletteUI();
       }
-      const lenM = p.match(/(\d{1,3})\s*(?:seconds|second|secs|sec|s\b)/);
+      if (neg.excluded.size) {
+        /* Family = a named hue RANGE, not a radius around the table hex:
+           purple/violet live at 250-300°, pink at 325-360° — a radius
+           around #800080 (300°) wide enough to catch the create palette's
+           violet primary (271°) also swallowed pastel pink (330°). */
+        const FAMILY_HUES = { purple: [250, 300], violet: [250, 300], indigo: [228, 262], navy: [208, 252], blue: [195, 252], sky: [195, 235], cyan: [178, 200], teal: [165, 195], turquoise: [165, 195], mint: [120, 165], emerald: [125, 165], green: [80, 165], lime: [65, 95], olive: [60, 95], yellow: [45, 70], gold: [38, 55], golden: [38, 55], amber: [32, 48], orange: [15, 45], brown: [12, 42], peach: [18, 40], coral: [345, 365], pink: [322, 360], rose: [330, 360], magenta: [295, 335], red: [345, 375], crimson: [340, 360], maroon: [345, 365], lavender: [245, 285], beige: [35, 55], cream: [40, 60], silver: null, grey: null, gray: null, white: null, black: null };
+        for (const name of neg.excluded) {
+          const range = FAMILY_HUES[name];
+          for (const role of ['bgColor', 'primaryColor', 'secondaryColor', 'accentColor']) {
+            const cur = state.params[role];
+            if (!cur || !/^#[0-9a-f]{6}$/i.test(cur)) continue;
+            const cH = hexToHsl(cur);
+            let inFamily;
+            if (range === null || range === undefined) inFamily = cH.s < 18; /* achromatic names match near-grey roles */
+            else { const h = cH.h < range[0] - 15 ? cH.h + 360 : cH.h; inFamily = h >= range[0] && h <= range[1] && cH.s >= 25; }
+            if (inFamily) {
+              if (color && color !== cur) {
+                const rH = hexToHsl(color);
+                state.params[role] = role === 'bgColor' ? hslToHex(rH.h, Math.max(35, rH.s), 16) : hslToHex(rH.h, rH.s, Math.min(62, Math.max(38, rH.l)));
+              } else state.params[role] = role === 'bgColor' ? '#141417' : '#d4d4d8';
+              applied.push('removed ' + name + ' from ' + role.replace('Color', ''));
+              state.isCustom = true;
+            }
+          }
+        }
+        renderPaletteUI();
+      }
+      const lenM = clean.match(/(\d{1,3})\s*(?:seconds|second|secs|sec|s\b)/);
       if (lenM) {
         const d = Math.min(120, Math.max(3, Number(lenM[1])));
         state.duration = d;
@@ -6507,28 +6665,28 @@ User prompt: ${prompt}`;
         const lv = document.getElementById('createLengthVal'); if (lv) lv.textContent = d + ' s';
         applied.push('length → ' + d + 's');
       }
-      const fpsM = p.match(/(\d{2,3})\s*fps/);
+      const fpsM = clean.match(/(\d{2,3})\s*fps/);
       if (fpsM) {
         state.fps = Number(fpsM[1]);
         try { syncPillSelection('fpsPills', String(state.fps)); syncPillSelection('exportFpsPills', String(state.fps)); } catch (e) {}
         applied.push('fps → ' + state.fps);
       }
-      const sizeM = p.match(/\b(8k|4k|2k)\b/) || p.match(/(full hd|1080p|720p)/);
+      const sizeM = clean.match(/\b(8k|4k|2k)\b/) || clean.match(/(full hd|1080p|720p)/);
       if (sizeM) {
         const map = { '8k': '8K', '4k': '4K', '2k': '2K', 'full hd': 'Full HD', '1080p': 'Full HD', '720p': 'HD' };
         state.size = map[sizeM[1]] || state.size;
         try { syncPillSelection('sizePills', state.size); syncPillSelection('exportSizePills', state.size); } catch (e) {}
         applied.push('size → ' + state.size);
       }
-      const ratioM = p.match(/(16:9|9:16|1:1|4:5|4:3)/);
+      const ratioM = clean.match(/(16:9|9:16|1:1|4:5|4:3)/);
       if (ratioM) {
         state.ratio = ratioM[1];
         try { syncPillSelection('ratioPills', state.ratio); syncPillSelection('exportRatioPills', state.ratio); } catch (e) {}
         applied.push('ratio → ' + state.ratio);
       }
-      if (/faster/.test(p) || /slower/.test(p)) {
+      if (/faster/.test(clean) || /slower/.test(clean)) {
         const cur = Number(state.params.speed) || 1;
-        state.params.speed = /faster/.test(p) ? Math.min(3, cur + 1) : Math.max(1, cur - 1);
+        state.params.speed = /faster/.test(clean) ? Math.min(3, cur + 1) : Math.max(1, cur - 1);
         const ctl = document.getElementById('ctlSpeed');
         if (ctl) { ctl.value = state.params.speed; ctl.dispatchEvent(new Event('input')); }
         applied.push('speed → ' + state.params.speed + '×');

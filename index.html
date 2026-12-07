@@ -1115,6 +1115,64 @@
       padding-bottom: 96px !important;
     }
   </style>
+
+  <style id="craftgrid-same-system-flow">
+    /* CraftGrid layout language for Flow Studio's existing tab workflow. */
+    :root{
+      --bg-app:#e9edf2; --bg-card:#ffffff; --bg-card-alt:#f3f5f8;
+      --border-subtle:#d9e0e9; --border-strong:#aeb9c6;
+      --accent-purple:#20242c; --accent-cyan:#52606f; --accent-violet:#20242c;
+      --grad-main:linear-gradient(135deg,#20242c,#20242c);
+      --text-main:#1d2531; --text-muted:#5f6b7a; --text-dim:#8491a3; --radius-card:16px;
+    }
+    body{background:#e9edf2!important;color:#1d2531;}
+    .app-shell{background:#e9edf2;}
+    .app-header{background:rgba(255,255,255,.97);border-bottom:1px solid #dbe1e9;backdrop-filter:none;}
+    .brand-icon{background:#20242c;box-shadow:none;} .brand-title .white{color:#1d2531;}
+    .brand-title .grad{background:none;-webkit-background-clip:initial;-webkit-text-fill-color:#1d2531;color:#1d2531;}
+    .btn-activate{background:#ffffff;border-color:#ccd4df;color:#26303d;box-shadow:none;}
+    .card{background:#ffffff;border-color:#dbe1e9;border-radius:16px;box-shadow:0 8px 24px rgba(31,41,55,.08);}
+    .section-label{color:#5f6b7a;} .section-label span.val{color:#171a21;}
+    .preview-wrapper{background:#dfe4eb;border-color:#ccd4df;}
+    #previewCanvas,#exportPreviewCanvas{box-shadow:0 10px 26px rgba(31,41,55,.22);}
+    .preview-footer{border-top-color:#dbe1e9;color:#687586;} .pf-title{color:#1d2531;}
+    .btn-play-round{background:#20242c;box-shadow:none;}
+    input[type="range"]{background:#d5dce5;}
+    input[type="range"]::-webkit-slider-thumb{background:#20242c;border-color:#ffffff;box-shadow:0 1px 5px rgba(31,41,55,.3);}
+    input[type="range"]::-moz-range-thumb{background:#20242c;border-color:#ffffff;box-shadow:0 1px 5px rgba(31,41,55,.3);}
+    .segmented{background:#eef1f5;border-color:#dbe1e9;}
+    .seg-btn{color:#687586;} .seg-btn.active{background:#ffffff;color:#171a21;box-shadow:0 1px 5px rgba(31,41,55,.16);}
+    .pill{background:#ffffff;border-color:#ccd4df;color:#5f6b7a;}
+    .pill:hover{border-color:#20242c;color:#171a21;} .pill.active{background:#eef1f5;border-color:#20242c;color:#171a21;box-shadow:none;}
+    textarea,input[type="text"],input[type="password"],select{background:#ffffff!important;border-color:#ccd4df!important;color:#1d2531!important;border-radius:10px;}
+    textarea:focus,input:focus,select:focus{border-color:#20242c!important;}
+    .btn-gradient{background:#171a21!important;color:#ffffff;border-radius:10px;box-shadow:none;min-height:52px;}
+    .btn-secondary{background:#ffffff;color:#26303d;border-color:#aeb9c6;border-radius:10px;}
+    .btn-secondary:hover{background:#eef1f5;}
+    .btn-icon-sm{background:#ffffff;color:#26303d;border-color:#ccd4df;}
+    .ref-dropzone{background:#f6f7f9;border-color:#aeb9c6;} .ref-dropzone:hover{background:#eef1f5;border-color:#20242c;}
+    .ref-preview-box,.info-banner,.meta-output-box,.recent-card,.modal-card{background:#f6f7f9!important;border-color:#dbe1e9!important;color:#26303d!important;}
+    .detail-grid div{background:#f6f7f9;border-color:#dbe1e9;color:#26303d;}
+    .meta-output-text,.detail-grid div strong{color:#1d2531;}
+    [style*="#0d0b1f"],[style*="#0e0c21"]{background-color:#f6f7f9!important;border-color:#dbe1e9!important;color:#26303d!important;}
+    .render-log-body{background:#f6f7f9!important;color:#394454!important;border-color:#dbe1e9!important;}
+    .failure-card{background:#fff5f5;border-color:#f1b6b0;}
+    .toast{background:#20242c;color:#ffffff;}
+    .bottom-nav{background:rgba(255,255,255,.98);border-top:1px solid #dbe1e9;backdrop-filter:none;}
+    .nav-item{color:#718093;} .nav-item.active{color:#171a21;}
+    .switch .track{background:#ccd4df;} .switch .track::after{background:#ffffff;} .switch input:checked + .track{background:#20242c;}
+    .queue-item,.check-item{background:#f6f7f9!important;border-color:#dbe1e9!important;color:#26303d!important;}
+    .lib-item{background:#f6f7f9!important;border-color:#dbe1e9!important;color:#26303d!important;}
+    .lib-actions button{background:#ffffff!important;border-color:#ccd4df!important;color:#26303d!important;}
+    .progress-track,.storage-track{background:#e3e8ef!important;}
+    .key-status-line{background:#f6f7f9!important;border-color:#dbe1e9!important;color:#5f6b7a!important;}
+    .btn-eye,.btn-get-key{background:#ffffff!important;border-color:#ccd4df!important;color:#26303d!important;}
+    .detail-grid{background:#f6f7f9!important;border-color:#dbe1e9!important;}
+    .cg-export-block{border:2px solid #20242c!important;}
+    .cg-export-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 12px;background:#f6f7f9;border:1px solid #dbe1e9;border-radius:10px;color:#171a21;font-size:13px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;}
+    .cg-export-readout{font-size:11.5px;font-weight:700;letter-spacing:0;text-transform:none;color:#5f6b7a;text-align:right;}
+    #btnSaveVideo{text-decoration:none;}
+  </style>
 </head>
 <body>
   <div class="app-shell">
@@ -10476,5 +10534,28 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       }
     });
   </script>
+
+<script id="craftgrid-flow-export-enhancer">
+(function(){
+  function build(){
+    var btn=document.getElementById('btnRenderVideo'); if(!btn||document.getElementById('cgFlowExportReadout')) return;
+    var card=btn.closest('section.card')||btn.closest('.card'); if(!card) return;
+    card.classList.add('cg-export-block');
+    var head=document.createElement('div'); head.className='cg-export-head';
+    head.innerHTML='<span>Export</span><span class="cg-export-readout" id="cgFlowExportReadout"></span>';
+    card.insertBefore(head, card.firstChild);
+    function activeText(id){ var root=document.getElementById(id); var b=root?root.querySelector('.pill.active'):null; return b?b.textContent.trim():''; }
+    function update(){
+      var readout=document.getElementById('cgFlowExportReadout'); if(!readout) return;
+      var specs=document.getElementById('exportFooterSpecs'); var len=document.getElementById('exportLengthVal');
+      readout.textContent=[activeText('exportFormatPills'),specs?specs.textContent.trim():'',len?len.textContent.trim():''].filter(Boolean).join(' • ');
+    }
+    document.addEventListener('click',function(e){ if(e.target.closest('#tab-export')) setTimeout(update,0); });
+    document.addEventListener('input',function(e){ if(e.target.closest('#tab-export')) setTimeout(update,0); });
+    update();
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',build); else build();
+})();
+</script>
 </body>
 </html>

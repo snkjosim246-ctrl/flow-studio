@@ -1713,11 +1713,8 @@
         <!-- B1: key input with show/hide eye + masked saved-key line -->
         <div>
           <div class="section-label">Gemini API Key</div>
-          <div class="key-input-row">
-            <input type="password" id="apiKeyInput" placeholder="Paste your Gemini API key here — any key format works" autocomplete="off" />
-            <button class="btn-eye" id="btnToggleKeyVisibility" title="Show / hide key" type="button">👁</button>
-            <a class="btn-get-key" id="btnGetApiKey" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get API Key</a>
-          </div>
+          <input type="hidden" id="apiKeyInput" />
+          <p style="font-size:11px;color:var(--text-muted);margin-top:6px;">API key is set once in Jasim Studio.</p>
           <p style="font-size:11px;color:var(--text-muted);margin-top:6px;" id="maskedKeyLine">No key saved.</p>
         </div>
 
@@ -1761,11 +1758,6 @@
           </label>
         </div>
 
-        <button class="btn-gradient" id="btnSaveApiKey">Save API Key</button>
-        <div class="btn-row">
-          <button class="btn-secondary" id="btnTestApiKey">🔌 Test key</button>
-          <button class="btn-secondary" id="btnRemoveApiKey" style="border-color:#ef4444;color:#fca5a5;">Remove key</button>
-        </div>
       </section>
 
       <section class="card" style="display:none;">
@@ -1832,7 +1824,6 @@
            the Settings (last) tab as a plain visible line. -->
       <section class="card" style="display:flex;flex-direction:column;gap:10px;">
         <p style="font-size:12px;color:var(--text-muted);">Flow Studio <strong style="color:var(--text-main);" id="appVersionLine">v4.4.1</strong></p>
-        <p style="font-size:13px;color:var(--text-main);">Developed by <strong>Jasim</strong></p>
         <button class="btn-secondary" id="btnResetApp" style="width:100%;">Reset app settings</button>
         <p style="font-size:11px;color:var(--text-muted);margin-top:-4px;">Reset restores default settings and removes the API key. Your saved Library creations are kept (use Clear All Data below to erase everything).</p>
       </section>
@@ -4698,9 +4689,14 @@
        10. GEMINI 2.5 FLASH API INTEGRATION (PARAMS, REFINE, METADATA)
        ========================================================================== */
     function getApiKey() {
-      // v2.2: strip ALL whitespace — pasted keys often carry spaces/newlines,
-      // and any key format is accepted as-is (no prefix assumptions).
-      return (localStorage.getItem("flow_studio_gemini_key") || "").replace(/\s+/g, "");
+      // Studio unification: Jasim's ONE Gemini key is saved by the Studio
+      // shell into the shared slots — check those first, then this app's
+      // own legacy slot. v2.2 whitespace stripping kept (pasted keys often
+      // carry spaces/newlines; any key format is accepted as-is).
+      const raw = localStorage.getItem("vf_gemini_key")
+        || localStorage.getItem("psd_studio_pro_gemini_key_v2")
+        || localStorage.getItem("flow_studio_gemini_key") || "";
+      return raw.replace(/\s+/g, "");
     }
 
     /* ------------------------------------------------------------------------
@@ -5018,7 +5014,7 @@
       const apiKey = getApiKey();
       if (!apiKey) {
         setKeyStatus("unset");
-        if (!silent) showToast("No API key to test — paste a key first.");
+        if (!silent) showToast("No API key to test — API key is set once in Jasim Studio.");
         return { ok: false, status: "unset" };
       }
       setKeyStatus("checking");
@@ -10130,7 +10126,7 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       document.getElementById("librarySearchInput").addEventListener("input", renderLibraryGrid);
 
       // Settings Actions
-      document.getElementById("btnSaveApiKey").addEventListener("click", async () => {
+      document.getElementById("btnSaveApiKey")?.addEventListener("click", async () => {
         const val = document.getElementById("apiKeyInput").value.replace(/\s+/g, "");
         if (val) localStorage.setItem("flow_studio_gemini_key", val);
         else localStorage.removeItem("flow_studio_gemini_key");
@@ -10218,14 +10214,14 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       refreshApiStatusUI();
 
       // B: key controls — eye toggle, test, remove, model picker, auto-test toggle
-      document.getElementById("btnToggleKeyVisibility").addEventListener("click", (e) => {
+      document.getElementById("btnToggleKeyVisibility")?.addEventListener("click", (e) => {
         const input = document.getElementById("apiKeyInput");
         const show = input.type === "password";
         input.type = show ? "text" : "password";
         e.currentTarget.textContent = show ? "🙈" : "👁";
       });
-      document.getElementById("btnTestApiKey").addEventListener("click", () => testGeminiKey());
-      document.getElementById("btnRemoveApiKey").addEventListener("click", () => {
+      document.getElementById("btnTestApiKey")?.addEventListener("click", () => testGeminiKey());
+      document.getElementById("btnRemoveApiKey")?.addEventListener("click", () => {
         localStorage.removeItem("flow_studio_gemini_key");
         discoveredModels = null;
         localStorage.removeItem("flow_studio_discovered_models");

@@ -1304,7 +1304,7 @@
             <span>Length</span>
             <span class="val" id="createLengthVal">10 s</span>
           </div>
-          <input type="range" id="createLengthSlider" min="3" max="60" value="10" />
+          <input type="range" id="createLengthSlider" min="3" max="120" value="10" />
         </div>
       </section>
 
@@ -1500,7 +1500,7 @@
             <span>Length</span>
             <span class="val" id="exportBlockLengthVal">10 s</span>
           </div>
-          <input type="range" id="exportBlockLengthSlider" min="3" max="60" value="10" />
+          <input type="range" id="exportBlockLengthSlider" min="3" max="120" value="10" />
         </div>
       </section>
 
@@ -1528,7 +1528,7 @@
             <span>Length</span>
             <span class="val" id="exportLengthVal">10 s</span>
           </div>
-          <input type="range" id="exportLengthSlider" min="3" max="60" value="10" />
+          <input type="range" id="exportLengthSlider" min="3" max="120" value="10" />
         </div>
 
         <div class="info-banner" id="exportEstimateBox">
@@ -1865,6 +1865,10 @@
             <option value="15">15 s</option>
             <option value="20">20 s</option>
             <option value="30">30 s</option>
+            <option value="45">45 s</option>
+            <option value="60">60 s</option>
+            <option value="90">90 s</option>
+            <option value="120">120 s</option>
           </select>
         </div>
 
@@ -6471,11 +6475,86 @@ User prompt: ${prompt}`;
       }
     }
 
+    const FLOW_COLOR_WORDS = { red:'#FF0000', crimson:'#DC143C', orange:'#FFA500', gold:'#FFD700', golden:'#FFD700', yellow:'#FFFF00', green:'#008000', emerald:'#50C878', teal:'#008080', turquoise:'#40E0D0', cyan:'#00FFFF', blue:'#0000FF', navy:'#000080', purple:'#800080', violet:'#EE82EE', magenta:'#FF00FF', pink:'#FFC0CB', white:'#FFFFFF', black:'#000000', silver:'#C0C0C0', gray:'#808080', grey:'#808080', brown:'#A52A2A', indigo:'#4B0082' };
+    function flowFindColor(p) {
+      const hex = p.match(/#([0-9a-f]{6})\b/) || p.match(/#([0-9a-f]{3})\b/);
+      if (hex) { let h = hex[1]; if (h.length === 3) h = h.split('').map(c => c + c).join(''); return '#' + h.toLowerCase(); }
+      for (const w of Object.keys(FLOW_COLOR_WORDS).sort((a, b) => b.length - a.length)) {
+        if (new RegExp('\\b' + w + '\\b').test(p)) return FLOW_COLOR_WORDS[w].toLowerCase();
+      }
+      return null;
+    }
+    function flowRefineLocal(rawText) {
+      const p = ' ' + String(rawText || '').toLowerCase() + ' ';
+      const applied = [];
+      const color = flowFindColor(p);
+      if (color) {
+        if (/background|\bbg\b/.test(p)) { state.params.bgColor = color; applied.push('background → ' + color); }
+        if (/primary/.test(p)) { state.params.primaryColor = color; applied.push('primary → ' + color); }
+        if (/secondary/.test(p)) { state.params.secondaryColor = color; applied.push('secondary → ' + color); }
+        if (/accent/.test(p) || !applied.length) { state.params.accentColor = color; applied.push('accent → ' + color); }
+        state.isCustom = true;
+        renderPaletteUI();
+      }
+      const lenM = p.match(/(\d{1,3})\s*(?:seconds|second|secs|sec|s\b)/);
+      if (lenM) {
+        const d = Math.min(120, Math.max(3, Number(lenM[1])));
+        state.duration = d;
+        state.exportDuration = d; // mirror the length slider handler
+        for (const id of ['createLengthSlider', 'exportLengthSlider', 'exportBlockLengthSlider']) {
+          const s = document.getElementById(id); if (s) s.value = d;
+        }
+        const lv = document.getElementById('createLengthVal'); if (lv) lv.textContent = d + ' s';
+        applied.push('length → ' + d + 's');
+      }
+      const fpsM = p.match(/(\d{2,3})\s*fps/);
+      if (fpsM) {
+        state.fps = Number(fpsM[1]);
+        try { syncPillSelection('fpsPills', String(state.fps)); syncPillSelection('exportFpsPills', String(state.fps)); } catch (e) {}
+        applied.push('fps → ' + state.fps);
+      }
+      const sizeM = p.match(/\b(8k|4k|2k)\b/) || p.match(/(full hd|1080p|720p)/);
+      if (sizeM) {
+        const map = { '8k': '8K', '4k': '4K', '2k': '2K', 'full hd': 'Full HD', '1080p': 'Full HD', '720p': 'HD' };
+        state.size = map[sizeM[1]] || state.size;
+        try { syncPillSelection('sizePills', state.size); syncPillSelection('exportSizePills', state.size); } catch (e) {}
+        applied.push('size → ' + state.size);
+      }
+      const ratioM = p.match(/(16:9|9:16|1:1|4:5|4:3)/);
+      if (ratioM) {
+        state.ratio = ratioM[1];
+        try { syncPillSelection('ratioPills', state.ratio); syncPillSelection('exportRatioPills', state.ratio); } catch (e) {}
+        applied.push('ratio → ' + state.ratio);
+      }
+      if (/faster/.test(p) || /slower/.test(p)) {
+        const cur = Number(state.params.speed) || 1;
+        state.params.speed = /faster/.test(p) ? Math.min(3, cur + 1) : Math.max(1, cur - 1);
+        const ctl = document.getElementById('ctlSpeed');
+        if (ctl) { ctl.value = state.params.speed; ctl.dispatchEvent(new Event('input')); }
+        applied.push('speed → ' + state.params.speed + '×');
+      }
+      if (applied.length) {
+        try { syncControlsFromParams(); } catch (e) {}
+        try { updatePreviewAspect(); } catch (e) {}
+      }
+      return applied;
+    }
     async function handleRefineMotion() {
       const btn = document.getElementById("btnApplyRefine");
       const changeReq = document.getElementById("refineInput").value.trim();
       if (!changeReq) {
         showToast("Enter what you want to change first.");
+        return;
+      }
+
+      // UNLIMITED REFINE (local, deterministic): instructions this parser
+      // understands (colours/hex, length, fps, size, ratio, speed) are applied
+      // ONLY as named, directly onto the current state — no AI call, no
+      // restart, everything else (incl. manual slider edits) untouched.
+      const localApplied = flowRefineLocal(changeReq);
+      if (localApplied.length) {
+        document.getElementById("refineInput").value = "";
+        showToast("Refined: " + localApplied.join(", "));
         return;
       }
 
@@ -8705,7 +8784,9 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
     function renderPaletteUI() {
       const row = document.getElementById("paletteRow");
       if (!row) return;
+      window.__paletteRebuilding = true; // removing a dirty hex input fires a spurious change — handlers must ignore it
       row.innerHTML = "";
+      window.__paletteRebuilding = false;
       PALETTE_KEYS.forEach(({ key, label }) => {
         const wrap = document.createElement("label");
         wrap.className = "swatch";
@@ -8727,8 +8808,30 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
         });
         const cap = document.createElement("span");
         cap.textContent = label;
+        // UNLIMITED: every swatch also takes ANY typed hex colour, not just the picker.
+        const hexIn = document.createElement("input");
+        hexIn.type = "text";
+        hexIn.id = `swatchhex-${key}`;
+        hexIn.value = input.value.toUpperCase();
+        hexIn.maxLength = 7;
+        hexIn.spellcheck = false;
+        hexIn.style.cssText = "width:66px;font-size:10px;text-align:center;padding:2px 4px;";
+        hexIn.setAttribute("aria-label", label + " colour hex — type any hex colour");
+        hexIn.addEventListener("change", () => {
+          if (window.__paletteRebuilding || !hexIn.isConnected) return; // a rebuild removing a dirty input fires a spurious change — ignore it
+          let v = hexIn.value.trim();
+          if (/^#?[0-9a-f]{3}$/i.test(v)) v = "#" + v.replace("#", "").split("").map(c => c + c).join("");
+          if (/^#?[0-9a-f]{6}$/i.test(v)) {
+            if (!v.startsWith("#")) v = "#" + v;
+            input.value = v;
+            hexIn.value = v.toUpperCase();
+            input.dispatchEvent(new Event("input"));
+          } else hexIn.value = input.value.toUpperCase();
+        });
+        input.addEventListener("input", () => { hexIn.value = input.value.toUpperCase(); });
         wrap.appendChild(input);
         wrap.appendChild(cap);
+        wrap.appendChild(hexIn);
         row.appendChild(wrap);
       });
     }

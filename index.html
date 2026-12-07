@@ -1838,16 +1838,6 @@
         </button>
       </section>
 
-      <!-- v4.2 (item 16): Activation Code — a DORMANT placeholder reserved
-           for future commercial licensing. Nothing is gated, locked or
-           restricted behind it in this version; the app works fully with
-           no code entered. -->
-      <section class="card" id="activationSection" style="display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center;">
-        <div class="section-label" style="color:var(--text-main);font-size:14px;margin-bottom:0;">Activation Code</div>
-        <input type="text" id="activationCodeInput" placeholder="Enter activation code" style="text-align:center;max-width:320px;width:100%;" autocomplete="off" />
-        <button class="btn-secondary" id="btnActivateCode" style="min-width:160px;">Activate</button>
-        <p id="activationNote" style="font-size:11.5px;color:var(--text-muted);display:none;"></p>
-      </section>
     </main>
 
     <!-- ======================================================================
@@ -2130,9 +2120,7 @@
        small on/off toggle. Settings cleaned for commercial release:
        About section removed; Defaults & Appearance, the model picker, the
        auto-test toggle and the AI Code Mode toggle are hidden from view
-       while their current defaults keep working in the backend. A dormant
-       Activation Code field sits at the very end of Settings, reserved
-       for future licensing — nothing is gated behind it. */
+       while their current defaults keep working in the backend. */
     /* v2.2 KEY FIX: this static chain is only a last-resort fallback for when
        live discovery is impossible. The real candidate list comes from
        discoverGeminiModels() below, which asks Google which models THIS key
@@ -10443,16 +10431,6 @@ Return ONLY valid JSON: { "title": "...", "description": "...", "keywords": ["ta
       document.getElementById("prodModeToggle").addEventListener("change", (e) => {
         document.getElementById("prodPanel").style.display = e.target.checked ? "flex" : "none";
       }); // v4.2: compact Production on/off toggle
-      // v4.2 (item 16): Activation Code — dormant. Stores the code locally
-      // and shows a neutral note; it never gates or locks anything.
-      const actBtn = document.getElementById("btnActivateCode");
-      if (actBtn) actBtn.addEventListener("click", () => {
-        const code = (document.getElementById("activationCodeInput").value || "").trim();
-        if (code) localStorage.setItem("flow_studio_activation_code", code);
-        const note = document.getElementById("activationNote");
-        if (note) { note.style.display = "block"; note.textContent = "Activation is not required in this version."; }
-        showToast("Activation is not required in this version.");
-      });
       document.getElementById("btnQcRegenerate").addEventListener("click", async () => {
         if (!qcRegenSettings || state.rendering) return;
         const s = qcRegenSettings;
